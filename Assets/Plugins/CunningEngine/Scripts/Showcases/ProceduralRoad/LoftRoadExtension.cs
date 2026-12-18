@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using UnityEditor;
 using UnityEditor.Splines;
 using System;
@@ -590,6 +590,11 @@ namespace UnityEditor.Splines.Extension
         [LabelText("右侧车道数")]
         public int rightLaneCount;
 
+        public Unity.Splines.Examples.RoadDivisionSettings division = new Unity.Splines.Examples.RoadDivisionSettings();
+        public float CarriagewayWidth => division != null && division.enabled
+            ? new Unity.Splines.Examples.RoadDivisionLayout(this).Width
+            : (leftLaneCount + rightLaneCount) * laneWidth.DefaultValue;
+
         [LabelText("内侧曲线")]
         public AnimationCurve inCurve = AnimationCurve.Linear(0, 0, 1, 1);
         [LabelText("外侧曲线")]
@@ -710,11 +715,11 @@ namespace UnityEditor.Splines.Extension
         [LabelText("道路标记数据")]
         public RoadMarkingData roadMarking;
 
-        [ShowIf("@this.roadTypeEnum == RoadType.GreenBelt_Define")]
+        [ShowIf("@this.roadTypeEnum == RoadType.GreenBelt_Define || (this.division != null && this.division.enabled)")]
         [LabelText("内侧偏移")]
         public float inOffset;
 
-        [ShowIf("@this.roadTypeEnum == RoadType.GreenBelt_Define")]
+        [ShowIf("@this.roadTypeEnum == RoadType.GreenBelt_Define || (this.division != null && this.division.enabled)")]
         [LabelText("外侧偏移")]
         public float outOffset;
 
@@ -1109,7 +1114,7 @@ namespace UnityEditor.Splines.Extension
             float totalWidth = 0;
             
             // 计算车道总宽度
-            totalWidth += (leftLaneCount + rightLaneCount) * laneWidth.DefaultValue;
+            totalWidth += CarriagewayWidth;
             
             // 添加人行道宽度
             totalWidth += leftSidewalkWidth.DefaultValue;

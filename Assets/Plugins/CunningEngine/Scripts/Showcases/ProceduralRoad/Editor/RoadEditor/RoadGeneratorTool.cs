@@ -47,7 +47,6 @@ namespace UnityEditor.Splines.Extension
             new List<(LoftRoadBehaviour, int, int)>();
         private static List<(LoftRoadBehaviour road, int splineIndex, int knotIndex)> availableConnections = 
             new List<(LoftRoadBehaviour, int, int)>();
-        private static bool autoUpdateJunction = true;
         private static bool showJunctionControls = true;
         private static bool showGizmos = true; // 添加显示Gizmo的控制变量
         private static bool showKnotPoints = true; // 添加显示knot点的控制变量
@@ -286,6 +285,8 @@ namespace UnityEditor.Splines.Extension
             Event e = Event.current;
             if (e == null) return;
             
+            long sceneGuiStarted = RoadGizmoProfiler.Begin();
+            string sceneGuiCategory = sceneGuiStarted == 0 ? null : "road-tool-" + e.type;
             try
             {
                 var roads = FindSceneRoads();
@@ -424,12 +425,6 @@ namespace UnityEditor.Splines.Extension
                     Handles.EndGUI();
                 }
                 
-                // 如果启用了自动更新，更新所有路口
-                if(autoUpdateJunction && e.type == EventType.MouseUp)
-                {
-                    JunctionGenerator.UpdateAllJunctions();
-                }
-
                 // 自动更新采样点与路口预览
                 if (IsToolUiVisible && (autoUpdateSamplePoints || autoPreviewJunctions))
                 {
@@ -439,7 +434,9 @@ namespace UnityEditor.Splines.Extension
 
                     if (autoUpdateSamplePoints && hasChangedRoads)
                     {
+                        long partStarted = RoadGizmoProfiler.Begin();
                         UpdateChangedRoads(changedRoads, roads);
+                        RoadGizmoProfiler.End(partStarted, "road-tool-analysis");
                         analysisUpdated = true;
                     }
 
@@ -451,10 +448,14 @@ namespace UnityEditor.Splines.Extension
                     {
                         if (!analysisUpdated)
                         {
-                            UpdateJunctionAnalysisForPreview(roads, changedRoads, previewRefreshRequested);
+                            long analysisStarted = RoadGizmoProfiler.Begin();
+                        UpdateJunctionAnalysisForPreview(roads, changedRoads, previewRefreshRequested);
+                        RoadGizmoProfiler.End(analysisStarted, "road-tool-preview-analysis");
                         }
 
+                        long partStarted = RoadGizmoProfiler.Begin();
                         RefreshAutomaticJunctionPreview(roads);
+                        RoadGizmoProfiler.End(partStarted, "road-tool-preview-build");
                         previewRefreshRequested = false;
                         lastPreviewUpdateTime = EditorApplication.timeSinceStartup;
                     }
@@ -479,6 +480,7 @@ namespace UnityEditor.Splines.Extension
                 // 记录错误但不中断编辑器
                 Debug.LogError($"OnSceneGUI 发生错误: {ex.Message}");
             }
+            finally { RoadGizmoProfiler.End(sceneGuiStarted, sceneGuiCategory); }
         }
 
         private static void DrawLegacyWindow(int windowID)
@@ -748,7 +750,7 @@ namespace UnityEditor.Splines.Extension
                 EditorGUILayout.Space(5);
 
                 // 其他路口控制选项
-                autoUpdateJunction = EditorGUILayout.Toggle("自动更新路口", autoUpdateJunction);
+                LoftRoadBehaviour.AutoUpdateConnectedJunctions = EditorGUILayout.Toggle("自动更新路口", LoftRoadBehaviour.AutoUpdateConnectedJunctions);
                 
                 if (GUILayout.Button("创建路口"))
                 {
@@ -1630,9 +1632,17 @@ namespace UnityEditor.Splines.Extension
             return EditorApplication.timeSinceStartup - lastPreviewUpdateTime >= PreviewUpdateInterval;
         }
 
+        private static PreviewObjectMarker[] FindScenePreviewMarkers()
+        {
+            return Resources.FindObjectsOfTypeAll<PreviewObjectMarker>()
+                .Where(marker => marker != null && marker.gameObject.scene.IsValid()
+                    && marker.gameObject.scene.isLoaded && !EditorUtility.IsPersistent(marker))
+                .ToArray();
+        }
+
         private static bool HasPreviewObjects()
         {
-            return GameObject.FindObjectsOfType<PreviewObjectMarker>()
+            return FindScenePreviewMarkers()
                 .Any(marker => marker != null &&
                                (marker.previewType == PreviewObjectType.Road ||
                                 marker.previewType == PreviewObjectType.Junction));
@@ -1653,7 +1663,7 @@ namespace UnityEditor.Splines.Extension
 
         private static void ClearPreviewObjects()
         {
-            var markers = GameObject.FindObjectsOfType<PreviewObjectMarker>();
+            var markers = FindScenePreviewMarkers();
             if (markers == null || markers.Length == 0)
                 return;
 

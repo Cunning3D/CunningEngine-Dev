@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using UnityEditor;
@@ -42,6 +42,8 @@ namespace Unity.Splines.Examples
         public JunctionData junctionRef;
         public bool isEndpointBoundary;
         public bool isGeneratedBoundaryControl;
+        public bool isEditableSegmentEndpoint;
+        public int junctionOccurrence;
         public RoadMarkerBoundaryRole boundaryRole;
     }
 
@@ -169,10 +171,29 @@ namespace Unity.Splines.Examples
 
         public IReadOnlyList<RoadMarker> RoadMarkers => m_RoadMarkers;
 
+        private int m_SemanticReadDepth;
+        private readonly HashSet<int> m_ReadSemanticSplines = new HashSet<int>();
+
+        internal readonly struct SemanticReadScope : IDisposable
+        {
+            private readonly LoftRoadBehaviour road;
+            internal SemanticReadScope(LoftRoadBehaviour road)
+            {
+                this.road = road;
+                if (road.m_SemanticReadDepth++ == 0) road.ClearRefreshReadCaches();
+            }
+            public void Dispose()
+            {
+                if (--road.m_SemanticReadDepth == 0) road.ClearRefreshReadCaches();
+            }
+        }
+
+        internal SemanticReadScope ReadSemanticsForRefresh() => new SemanticReadScope(this);
+
         internal IReadOnlyList<LogicalSegmentDef> GetLogicalSegments(int splineIndex)
         {
             EnsureSplineSemanticCacheCapacity();
-            RebuildSplineSemanticCache(splineIndex);
+            if (m_SemanticReadDepth == 0 || m_ReadSemanticSplines.Add(splineIndex)) RebuildSplineSemanticCache(splineIndex);
             if (splineIndex < 0 || splineIndex >= m_SplineSemanticCaches.Count)
             {
                 return Array.Empty<LogicalSegmentDef>();
@@ -346,7 +367,8 @@ namespace Unity.Splines.Examples
             float curveU,
             JunctionData junction,
             bool isGeneratedBoundaryControl = false,
-            RoadMarkerBoundaryRole boundaryRole = RoadMarkerBoundaryRole.None)
+            RoadMarkerBoundaryRole boundaryRole = RoadMarkerBoundaryRole.None,
+            int junctionOccurrence = 0)
         {
             if (LoftSplines == null || splineIndex < 0 || splineIndex >= LoftSplines.Count)
             {
@@ -362,7 +384,7 @@ namespace Unity.Splines.Examples
             float clampedCurveU = Mathf.Clamp01(curveU);
             int preferredKnotIndex = ResolveFallbackKnotIndexForCurveU(spline, clampedCurveU);
             bool isEndpoint = clampedCurveU <= SegmentCurveUEpsilon || clampedCurveU >= 1f - SegmentCurveUEpsilon;
-            bool isPinnedToKnot = isEndpoint;
+            bool isPinnedToKnot = isEndpoint && !spline.Closed;
             if (isPinnedToKnot)
             {
                 preferredKnotIndex = clampedCurveU >= 0.5f ? spline.Count - 1 : 0;
@@ -377,7 +399,8 @@ namespace Unity.Splines.Examples
                 isEndpoint,
                 junction,
                 isGeneratedBoundaryControl,
-                ResolveMarkerBoundaryRole(isEndpoint, boundaryRole, clampedCurveU));
+                ResolveMarkerBoundaryRole(isEndpoint, boundaryRole, clampedCurveU),
+                junctionOccurrence);
         }
 
         internal long EnsureJunctionMarkerAtWorldPosition(
@@ -597,7 +620,8 @@ namespace Unity.Splines.Examples
             bool isEndpoint,
             JunctionData junction,
             bool isGeneratedBoundaryControl,
-            RoadMarkerBoundaryRole boundaryRole)
+            RoadMarkerBoundaryRole boundaryRole,
+            int junctionOccurrence = 0)
         {
             if (LoftSplines == null || splineIndex < 0 || splineIndex >= LoftSplines.Count)
             {
@@ -633,7 +657,8 @@ namespace Unity.Splines.Examples
 
                     if (isGeneratedBoundaryControl)
                     {
-                        bool sameBoundaryRole = candidate.boundaryRole == boundaryRole;
+                        bool sameBoundaryRole = candidate.boundaryRole == boundaryRole
+                            && candidate.junctionOccurrence == junctionOccurrence;
                         if (sameBoundaryRole
                             && (boundaryRole != RoadMarkerBoundaryRole.Endpoint
                                 || (candidate.curveU >= 0.5f) == (curveU >= 0.5f)))
@@ -704,6 +729,7 @@ namespace Unity.Splines.Examples
             marker.junctionRef = junction;
             marker.isEndpointBoundary = isEndpoint;
             marker.isGeneratedBoundaryControl = isGeneratedBoundaryControl;
+            marker.junctionOccurrence = junctionOccurrence;
             marker.boundaryRole = boundaryRole;
 
             RebuildSplineSemanticCache(splineIndex);
@@ -750,10 +776,17 @@ namespace Unity.Splines.Examples
                 return false;
             }
 
+            if (startMarker.isEditableSegmentEndpoint && endMarker.isEditableSegmentEndpoint)
+                return false;
+
             return startMarker.kind == RoadMarkerKind.Junction
                 && endMarker.kind == RoadMarkerKind.Junction
                 && startMarker.junctionRef != null
-                && startMarker.junctionRef == endMarker.junctionRef;
+                && startMarker.junctionRef == endMarker.junctionRef
+                && (!startMarker.junctionRef.IsImplicitAutoJunction
+                    || (startMarker.junctionOccurrence == endMarker.junctionOccurrence
+                        && startMarker.boundaryRole == RoadMarkerBoundaryRole.LowerCurveU
+                        && endMarker.boundaryRole == RoadMarkerBoundaryRole.UpperCurveU));
         }
 
         internal void EnsureRoadId()
@@ -947,7 +980,7 @@ namespace Unity.Splines.Examples
                     continue;
                 }
 
-                if (marker.isEndpointBoundary)
+                if (marker.isEndpointBoundary && !spline.Closed)
                 {
                     marker.preferredKnotIndex = marker.curveU >= 0.5f ? spline.Count - 1 : 0;
                     marker.curveU = ComputeKnotCurveU(spline, marker.preferredKnotIndex);

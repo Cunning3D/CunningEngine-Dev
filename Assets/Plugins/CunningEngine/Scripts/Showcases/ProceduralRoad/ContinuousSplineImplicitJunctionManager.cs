@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -11,28 +11,37 @@ using Object = UnityEngine.Object;
 
 namespace Unity.Splines.Examples
 {
-    internal static class ContinuousSplineImplicitJunctionManager
+    internal static partial class ContinuousSplineImplicitJunctionManager
     {
         private const string RoadDataRootName = "Road_Data";
         private const string ImplicitJunctionObjectName = "Road_Junction_Implicit";
-        private const float IntersectionHeightThreshold = 2f;
-        private const float IntersectionMergeDistance = 4f;
         private const float SignatureMatchDistance = 12f;
-        private const float CurveUMergeTolerance = 0.05f;
         private const float CurveUEpsilon = 0.0001f;
-        private const float ImplicitJunctionShapeRangeScale = 1f;
-        private const float ImplicitJunctionMinCutback = 2f;
-        private const float ImplicitJunctionCutbackMargin = 0.25f;
-        private const float ImplicitJunctionMinCrossSin = 0.35f;
-        private const float ImplicitJunctionEndpointDistanceEpsilon = 0.05f;
         private const float BoundaryAlignmentWarningDistance = 0.02f;
-        private const int BoundaryTransitionRefineIterations = 7;
 
         private static readonly Dictionary<LoftRoadBehaviour, HashSet<int>> s_DirtyRoads =
             new Dictionary<LoftRoadBehaviour, HashSet<int>>();
 
         private static bool s_Registered;
         private static bool s_FlushPending;
+        private const double SolveIdleDelaySeconds = 0.15;
+        private static double s_LastEnqueueTime;
+        private static long s_RequestVersion;
+        private static PendingSolve s_PendingSolve;
+        private static readonly RoadJunctionSolver.Session s_SolverSession = new RoadJunctionSolver.Session();
+        private static readonly Dictionary<JunctionData, ImplicitJunctionCandidate> s_AppliedCandidates = new Dictionary<JunctionData, ImplicitJunctionCandidate>();
+        private static int s_UpdatedJunctionCount;
+        private static Dictionary<RoadSplineHandle, ulong> s_AppliedRoadInputs = new Dictionary<RoadSplineHandle, ulong>();
+
+        private sealed class PendingSolve
+        {
+            public readonly System.Threading.CancellationTokenSource cancellation = new System.Threading.CancellationTokenSource();
+            public long version;
+            public double snapshotMilliseconds, solveMilliseconds;
+            public int sampleCount, recomputedPairs, reusedPairs;
+            public Dictionary<RoadJunctionSolver.Road, AuthoringSplinePolyline> sources;
+            public System.Threading.Tasks.Task<List<RoadJunctionSolver.Junction>> task;
+        }
 
         internal static bool IsApplyingChanges { get; private set; }
 
@@ -82,17 +91,6 @@ namespace Unity.Splines.Examples
             public Rect boundsXZ;
         }
 
-        private sealed class CandidateAnchor
-        {
-            public LoftRoadBehaviour road;
-            public int splineIndex;
-            public float curveU;
-            public Vector3 position;
-            public float width;
-
-            public RoadSplineHandle Handle => new RoadSplineHandle(road.StableRoadId, splineIndex);
-        }
-
         private sealed class BoundaryAnchor
         {
             public LoftRoadBehaviour road;
@@ -103,27 +101,17 @@ namespace Unity.Splines.Examples
             public bool includeInConnectedRoads;
             public long markerId;
             public RoadMarkerBoundaryRole boundaryRole;
-            public int resolvedCurveIndex = -1;
-            public float resolvedLocalT = -1f;
+            public int occurrence;
 
             public RoadSplineHandle Handle => new RoadSplineHandle(road.StableRoadId, splineIndex);
-        }
-
-        private sealed class RawIntersectionCandidate
-        {
-            public Vector3 center;
-            public readonly CandidateAnchor[] anchors = new CandidateAnchor[2];
-            public float mergeRadius;
         }
 
         private sealed class ImplicitJunctionCandidate
         {
             public Vector3 center;
-            public readonly Dictionary<RoadSplineHandle, CandidateAnchor> anchors =
-                new Dictionary<RoadSplineHandle, CandidateAnchor>();
-
-            public string Signature =>
-                string.Join("|", anchors.Keys.OrderBy(key => key.roadId).ThenBy(key => key.splineIndex).Select(key => key.ToString()));
+            public readonly List<BoundaryAnchor> boundaries = new List<BoundaryAnchor>();
+            public string Signature => string.Join("|", boundaries.Select(b => b.Handle).Distinct()
+                .OrderBy(h => h.roadId).ThenBy(h => h.splineIndex).Select(h => h.ToString()));
         }
 
         private sealed class ExplicitJunctionCoverage
@@ -131,31 +119,6 @@ namespace Unity.Splines.Examples
             public Vector3 center;
             public float radius;
             public readonly HashSet<RoadSplineHandle> connectedSplines = new HashSet<RoadSplineHandle>();
-        }
-
-        private sealed class SplineArcProfile
-        {
-            public readonly List<float> curveUs = new List<float>();
-            public readonly List<float> cumulativeLengths = new List<float>();
-            public float totalLength;
-        }
-
-        private sealed class BoundaryProbePoint
-        {
-            public float curveU;
-            public float arcDistance;
-            public Vector3 position;
-        }
-
-        private sealed class BoundaryProbeLine
-        {
-            public CandidateAnchor anchor;
-            public LoftRoadExtensionData roadData;
-            public SplineArcProfile profile;
-            public float centerDistance;
-            public float cutbackDistance;
-            public float probeStep;
-            public readonly List<BoundaryProbePoint> points = new List<BoundaryProbePoint>();
         }
 
         internal static void EnqueueRoad(LoftRoadBehaviour road, int splineIndex)
@@ -173,12 +136,12 @@ namespace Unity.Splines.Examples
                     s_DirtyRoads.Add(road, dirtySplineIndices);
                 }
 
-                if (splineIndex >= 0)
-                {
-                    dirtySplineIndices.Add(splineIndex);
-                }
+                dirtySplineIndices.Add(splineIndex >= 0 ? splineIndex : -1);
             }
 
+            s_PendingSolve?.cancellation.Cancel();
+            s_RequestVersion++;
+            s_LastEnqueueTime = EditorApplication.timeSinceStartup;
             s_FlushPending = true;
             Register();
         }
@@ -190,6 +153,9 @@ namespace Unity.Splines.Examples
                 s_DirtyRoads.Remove(road);
             }
 
+            s_PendingSolve?.cancellation.Cancel();
+            s_RequestVersion++;
+            s_LastEnqueueTime = EditorApplication.timeSinceStartup;
             s_FlushPending = true;
             Register();
         }
@@ -207,13 +173,79 @@ namespace Unity.Splines.Examples
 
         private static void FlushOnEditorUpdate()
         {
-            if (IsApplyingChanges || !s_FlushPending)
+            if (IsApplyingChanges || EditorApplication.isCompiling || EditorApplication.isUpdating || GUIUtility.hotControl != 0) return;
+            if (s_PendingSolve != null)
             {
-                return;
+                if (!s_PendingSolve.task.IsCompleted) return;
+                PendingSolve completed = s_PendingSolve;
+                s_PendingSolve = null;
+                completed.cancellation.Dispose();
+                if (completed.task.IsFaulted)
+                {
+                    Debug.LogException(completed.task.Exception);
+                    if (completed.version == s_RequestVersion) s_FlushPending = false;
+                    return;
+                }
+                if (!completed.task.IsCanceled && completed.version == s_RequestVersion)
+                {
+                    try
+                    {
+                        IsApplyingChanges = true;
+                        var preApplyInteraction = RoadRuntimePerformance.Consume();
+                        long resultStarted = RoadRuntimePerformance.Start();
+                        var candidates = BuildSolvedCandidates(completed.task.Result, completed.sources, BuildExplicitJunctionCoverages());
+                        var existing = Object.FindObjectsByType<JunctionData>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+                            .Where(j => j != null && j.IsImplicitAutoJunction && !j.IsPreview).ToList();
+                        double preparationMilliseconds = RoadRuntimePerformance.Elapsed(resultStarted);
+                        var applyWatch = System.Diagnostics.Stopwatch.StartNew();
+                        ApplyCandidates(candidates, existing);
+                        double applyMilliseconds = applyWatch.Elapsed.TotalMilliseconds;
+                        double reportEnqueueMilliseconds = 0;
+                        long appliedAt = RoadRuntimePerformance.Start();
+                        RoadGizmoProfiler.ObserveAutomaticApply();
+                        UnityEditor.EditorApplication.CallbackFunction observeNextUpdate = null;
+                        observeNextUpdate = () => {
+                            EditorApplication.update -= observeNextUpdate;
+                            double nextUpdateMilliseconds = RoadRuntimePerformance.Elapsed(appliedAt);
+                            RoadPerformanceReportWriter.Enqueue("Logs/road-junction-editor-latency.json", new {
+                                completed.version, recordedAtUtc = DateTime.UtcNow.ToString("O"),
+                                preparationMilliseconds, applyMilliseconds, reportEnqueueMilliseconds, nextUpdateMilliseconds,
+                                editorCompiling = EditorApplication.isCompiling, editorUpdating = EditorApplication.isUpdating
+                            });
+                        };
+                        EditorApplication.update += observeNextUpdate;
+                        long reportStarted = RoadRuntimePerformance.Start();
+                        RoadPerformanceReportWriter.Enqueue("Logs/road-junction-performance.json", new {
+                            completed.version, completed.sampleCount, completed.snapshotMilliseconds, completed.solveMilliseconds,
+                            completed.recomputedPairs, completed.reusedPairs, updatedJunctions = s_UpdatedJunctionCount,
+                            preparationMilliseconds, applyMilliseconds, junctions = candidates.Count,
+                            markersMilliseconds = s_MarkerApplyMilliseconds, roadsMilliseconds = s_RoadRefreshMilliseconds,
+                            meshesMilliseconds = s_JunctionMeshMilliseconds, preApplyInteraction,
+                            interaction = RoadRuntimePerformance.Consume()
+                        });
+                        reportEnqueueMilliseconds = RoadRuntimePerformance.Elapsed(reportStarted);
+                        s_DirtyRoads.Clear();
+                        s_FlushPending = false;
+                    }
+                    catch (Exception error) { s_FlushPending = false; Debug.LogException(error); }
+                    finally { IsApplyingChanges = false; }
+                }
             }
-
-            s_FlushPending = false;
-            Flush();
+            if (!s_FlushPending || EditorApplication.timeSinceStartup - s_LastEnqueueTime < SolveIdleDelaySeconds) return;
+            var snapshotWatch = System.Diagnostics.Stopwatch.StartNew();
+            var polylines = BuildAuthoringSplinePolylines(CollectEligibleRoads());
+            var roads = BuildSolverRoads(polylines, out var sources);
+            var pending = new PendingSolve { version = s_RequestVersion, sources = sources,
+                sampleCount = roads.Sum(r => r.points.Count), snapshotMilliseconds = snapshotWatch.Elapsed.TotalMilliseconds };
+            s_PendingSolve = pending;
+            pending.task = System.Threading.Tasks.Task.Run(() => {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var result = s_SolverSession.Solve(roads, pending.cancellation.Token);
+                pending.recomputedPairs = s_SolverSession.RecomputedPairs;
+                pending.reusedPairs = s_SolverSession.ReusedPairs;
+                pending.solveMilliseconds = watch.Elapsed.TotalMilliseconds;
+                return result;
+            }, pending.cancellation.Token);
         }
 
         private static void Flush()
@@ -223,6 +255,9 @@ namespace Unity.Splines.Examples
                 return;
             }
 
+            s_PendingSolve?.cancellation.Cancel();
+            s_RequestVersion++;
+            s_FlushPending = false;
             try
             {
                 IsApplyingChanges = true;
@@ -284,9 +319,29 @@ namespace Unity.Splines.Examples
             return eligibleRoads;
         }
 
+        private sealed class SampleCache
+        {
+            public AuthoringSplinePolyline polyline;
+            public Matrix4x4 matrix;
+            public BezierKnot[] knots;
+            public bool closed;
+            public float spacing;
+        }
+        private static readonly Dictionary<RoadSplineHandle, SampleCache> s_SampleCache = new Dictionary<RoadSplineHandle, SampleCache>();
+
+        private static bool MatchesSampleCache(SampleCache cache, LoftRoadBehaviour road, Spline spline, float width, float spacing)
+        {
+            if (cache.polyline.road != road || cache.polyline.spline != spline || cache.closed != spline.Closed
+                || cache.polyline.width != width || cache.spacing != spacing || !cache.matrix.Equals(road.transform.localToWorldMatrix)
+                || cache.knots.Length != spline.Count) return false;
+            for (int i = 0; i < cache.knots.Length; i++) if (!cache.knots[i].Equals(spline[i])) return false;
+            return true;
+        }
+
         private static List<AuthoringSplinePolyline> BuildAuthoringSplinePolylines(List<LoftRoadBehaviour> roads)
         {
             List<AuthoringSplinePolyline> polylines = new List<AuthoringSplinePolyline>();
+            var live = new HashSet<RoadSplineHandle>();
             foreach (LoftRoadBehaviour road in roads)
             {
                 IReadOnlyList<Spline> splines = road.Container?.Splines;
@@ -303,13 +358,28 @@ namespace Unity.Splines.Examples
                         continue;
                     }
 
+                    var key = new RoadSplineHandle(road.StableRoadId, splineIndex);
+                    live.Add(key);
+                    float width = ResolveRoadWidth(road, splineIndex);
+                    TryGetRoadData(road, splineIndex, out LoftRoadExtensionData roadData);
+                    float spacing = Mathf.Min(0.25f, ResolveImplicitJunctionSampleInterval(roadData));
+                    if (s_SampleCache.TryGetValue(key, out var cached) && MatchesSampleCache(cached, road, spline, width, spacing))
+                    {
+                        polylines.Add(cached.polyline);
+                        continue;
+                    }
                     if (TryBuildAuthoredSplinePolyline(road, splineIndex, spline, out AuthoringSplinePolyline polyline))
                     {
                         polylines.Add(polyline);
+                        var knots = new BezierKnot[spline.Count];
+                        for (int i = 0; i < knots.Length; i++) knots[i] = spline[i];
+                        s_SampleCache[key] = new SampleCache { polyline = polyline, knots = knots, closed = spline.Closed,
+                            matrix = road.transform.localToWorldMatrix, spacing = spacing };
                     }
                 }
             }
 
+            foreach (var key in s_SampleCache.Keys.Where(key => !live.Contains(key)).ToArray()) s_SampleCache.Remove(key);
             return polylines;
         }
 
@@ -322,11 +392,12 @@ namespace Unity.Splines.Examples
             polyline = null;
             float width = ResolveRoadWidth(road, splineIndex);
             TryGetRoadData(road, splineIndex, out LoftRoadExtensionData roadData);
-            float desiredSpacing = ResolveImplicitJunctionSampleInterval(roadData);
+            float desiredSpacing = Mathf.Min(0.25f, ResolveImplicitJunctionSampleInterval(roadData));
             List<float> denseCurveUs = new List<float>(128);
             List<float> denseLengths = new List<float>(128);
             List<float> curveUs = new List<float>(Mathf.Max(32, spline.Count * 2));
-            BuildArcLengthResampledCurveUs(road, splineIndex, spline, desiredSpacing, curveUs, denseCurveUs, denseLengths);
+            var sampler = new RoadSplineSampler(spline);
+            BuildArcLengthResampledCurveUs(road.transform, sampler, spline, desiredSpacing, curveUs, denseCurveUs, denseLengths);
 
             polyline = new AuthoringSplinePolyline
             {
@@ -341,19 +412,20 @@ namespace Unity.Splines.Examples
             float maxX = float.NegativeInfinity;
             float maxZ = float.NegativeInfinity;
 
+            Matrix4x4 localToWorld = road.transform.localToWorldMatrix;
             float previousCurveU = float.NegativeInfinity;
             Vector3 previousPosition = default;
             bool hasPrevious = false;
             for (int index = 0; index < curveUs.Count; index++)
             {
                 float curveU = Mathf.Clamp01(curveUs[index]);
-                if (hasPrevious && Mathf.Abs(curveU - previousCurveU) <= CurveUEpsilon)
+                if (hasPrevious && Mathf.Abs(curveU - previousCurveU) <= 1e-7f)
                 {
                     continue;
                 }
 
-                Vector3 position = road.EvaluateSplineWorldPosition(splineIndex, curveU);
-                if (hasPrevious && Vector3.Distance(previousPosition, position) <= 0.05f)
+                Vector3 position = localToWorld.MultiplyPoint3x4(sampler.EvaluatePosition(curveU));
+                if (hasPrevious && curveU < 1f && Vector3.Distance(previousPosition, position) <= 0.00001f)
                 {
                     previousCurveU = curveU;
                     continue;
@@ -386,8 +458,8 @@ namespace Unity.Splines.Examples
         }
 
         private static void BuildArcLengthResampledCurveUs(
-            LoftRoadBehaviour road,
-            int splineIndex,
+            Transform roadTransform,
+            RoadSplineSampler sampler,
             Spline spline,
             float sampleInterval,
             List<float> curveUs,
@@ -403,7 +475,7 @@ namespace Unity.Splines.Examples
                 curveUs.Add(LoftRoadBehaviour.ComputeKnotCurveU(spline, knotIndex));
             }
 
-            BuildWholeSplineArcLengthTable(road, splineIndex, Mathf.Max(0.01f, sampleInterval * 0.25f), denseCurveUs, denseLengths);
+            BuildWholeSplineArcLengthTable(roadTransform, sampler, Mathf.Max(0.01f, sampleInterval * 0.25f), denseCurveUs, denseLengths);
             float totalLength = denseLengths.Count > 0 ? denseLengths[denseLengths.Count - 1] : 0f;
             for (float targetDistance = sampleInterval; targetDistance < totalLength - sampleInterval * 0.5f; targetDistance += sampleInterval)
             {
@@ -414,8 +486,8 @@ namespace Unity.Splines.Examples
         }
 
         private static void BuildWholeSplineArcLengthTable(
-            LoftRoadBehaviour road,
-            int splineIndex,
+            Transform roadTransform,
+            RoadSplineSampler sampler,
             float desiredStepLength,
             List<float> curveUs,
             List<float> cumulativeLengths)
@@ -423,12 +495,12 @@ namespace Unity.Splines.Examples
             curveUs.Clear();
             cumulativeLengths.Clear();
 
-            if (road == null)
+            if (roadTransform == null)
             {
                 return;
             }
 
-            float estimatedLength = EstimateSplineLength(road, splineIndex, 96);
+            float estimatedLength = EstimateSplineLength(roadTransform, sampler, 96);
             int resolution = Mathf.Clamp(
                 Mathf.CeilToInt(Mathf.Max(estimatedLength, desiredStepLength) / Mathf.Max(0.1f, desiredStepLength)),
                 24,
@@ -437,12 +509,12 @@ namespace Unity.Splines.Examples
             curveUs.Add(0f);
             cumulativeLengths.Add(0f);
 
-            Vector3 previous = road.EvaluateSplineWorldPosition(splineIndex, 0f);
+            Vector3 previous = roadTransform.TransformPoint(sampler.EvaluatePosition(0f));
             float accumulated = 0f;
             for (int stepIndex = 1; stepIndex <= resolution; stepIndex++)
             {
                 float curveU = stepIndex / (float)resolution;
-                Vector3 current = road.EvaluateSplineWorldPosition(splineIndex, curveU);
+                Vector3 current = roadTransform.TransformPoint(sampler.EvaluatePosition(curveU));
                 accumulated += Vector3.Distance(previous, current);
                 curveUs.Add(curveU);
                 cumulativeLengths.Add(accumulated);
@@ -489,214 +561,99 @@ namespace Unity.Splines.Examples
             return coverages;
         }
 
+        private static List<RoadJunctionSolver.Road> BuildSolverRoads(List<AuthoringSplinePolyline> polylines,
+            out Dictionary<RoadJunctionSolver.Road, AuthoringSplinePolyline> sources)
+        {
+            var roads = new List<RoadJunctionSolver.Road>();
+            sources = new Dictionary<RoadJunctionSolver.Road, AuthoringSplinePolyline>();
+            foreach (AuthoringSplinePolyline polyline in polylines)
+            {
+                TryGetRoadData(polyline.road, polyline.splineIndex, out LoftRoadExtensionData data);
+                float outer = (data != null && data.enableCurb ? data.curbWidth : 0f)
+                    + (data != null && data.enableRoadEdge ? data.roadEdgeWidth : 0f);
+                var road = new RoadJunctionSolver.Road {
+                    id = polyline.road.StableRoadId, splineIndex = polyline.splineIndex, closed = polyline.spline.Closed,
+                    leftWidth = polyline.width * 0.5 + outer + Math.Max(0, data?.leftSidewalkWidth.DefaultValue ?? 0),
+                    rightWidth = polyline.width * 0.5 + outer + Math.Max(0, data?.rightSidewalkWidth.DefaultValue ?? 0)
+                };
+                for (int i = 0; i < polyline.positions.Count; i++)
+                {
+                    Vector3 position = polyline.positions[i];
+                    road.points.Add(new RoadJunctionSolver.Point(position.x, position.y, position.z));
+                    road.parameters.Add(polyline.curveUs[i]);
+                }
+                roads.Add(road);
+                sources.Add(road, polyline);
+            }
+            return roads;
+        }
+
         private static List<ImplicitJunctionCandidate> BuildImplicitJunctionCandidates(
-            List<AuthoringSplinePolyline> polylines,
-            List<ExplicitJunctionCoverage> explicitCoverages)
+            List<AuthoringSplinePolyline> polylines, List<ExplicitJunctionCoverage> explicitCoverages)
         {
-            List<RawIntersectionCandidate> rawCandidates = new List<RawIntersectionCandidate>();
-            for (int polylineIndex = 0; polylineIndex < polylines.Count; polylineIndex++)
-            {
-                AuthoringSplinePolyline a = polylines[polylineIndex];
-                for (int otherIndex = polylineIndex + 1; otherIndex < polylines.Count; otherIndex++)
-                {
-                    AuthoringSplinePolyline b = polylines[otherIndex];
-                    if (a.road == b.road && a.splineIndex == b.splineIndex)
-                    {
-                        continue;
-                    }
-
-                    if (!a.boundsXZ.Overlaps(b.boundsXZ))
-                    {
-                        continue;
-                    }
-
-                    CollectPairIntersections(a, b, rawCandidates);
-                }
-            }
-
-            List<ImplicitJunctionCandidate> groupedCandidates = GroupCandidates(rawCandidates);
-            groupedCandidates.RemoveAll(candidate => candidate.anchors.Count < 2 || IsCoveredByExplicitJunction(candidate, explicitCoverages));
-            return groupedCandidates;
+            var roads = BuildSolverRoads(polylines, out var sources);
+            return BuildSolvedCandidates(RoadJunctionSolver.Solve(roads), sources, explicitCoverages);
         }
 
-        private static void CollectPairIntersections(
-            AuthoringSplinePolyline a,
-            AuthoringSplinePolyline b,
-            List<RawIntersectionCandidate> rawCandidates)
+        private static List<ImplicitJunctionCandidate> BuildSolvedCandidates(List<RoadJunctionSolver.Junction> solvedJunctions,
+            Dictionary<RoadJunctionSolver.Road, AuthoringSplinePolyline> sources, List<ExplicitJunctionCoverage> explicitCoverages)
         {
-            for (int segmentIndexA = 0; segmentIndexA < a.positions.Count - 1; segmentIndexA++)
+            var result = new List<ImplicitJunctionCandidate>();
+            foreach (RoadJunctionSolver.Junction solved in solvedJunctions)
             {
-                Vector3 a0 = a.positions[segmentIndexA];
-                Vector3 a1 = a.positions[segmentIndexA + 1];
-                for (int segmentIndexB = 0; segmentIndexB < b.positions.Count - 1; segmentIndexB++)
+                var candidate = new ImplicitJunctionCandidate {
+                    center = new Vector3((float)solved.center.x, (float)solved.center.y, (float)solved.center.z)
+                };
+                var occurrences = new Dictionary<RoadJunctionSolver.Road, int>();
+                foreach (RoadJunctionSolver.Span span in solved.spans)
                 {
-                    Vector3 b0 = b.positions[segmentIndexB];
-                    Vector3 b1 = b.positions[segmentIndexB + 1];
-                    if (!TryIntersectSegmentsXZ(a0, a1, b0, b1, out float tA, out float tB))
-                    {
-                        continue;
-                    }
-
-                    float curveUA = Mathf.Lerp(a.curveUs[segmentIndexA], a.curveUs[segmentIndexA + 1], tA);
-                    float curveUB = Mathf.Lerp(b.curveUs[segmentIndexB], b.curveUs[segmentIndexB + 1], tB);
-                    if (IsEndpointCurveU(curveUA) && IsEndpointCurveU(curveUB))
-                    {
-                        continue;
-                    }
-
-                    Vector3 positionA = Vector3.Lerp(a0, a1, tA);
-                    Vector3 positionB = Vector3.Lerp(b0, b1, tB);
-                    if (Mathf.Abs(positionA.y - positionB.y) > IntersectionHeightThreshold)
-                    {
-                        continue;
-                    }
-
-                    RawIntersectionCandidate rawCandidate = new RawIntersectionCandidate
-                    {
-                        center = (positionA + positionB) * 0.5f,
-                        mergeRadius = Mathf.Max(IntersectionMergeDistance, Mathf.Max(a.width, b.width)),
-                    };
-                    rawCandidate.anchors[0] = new CandidateAnchor
-                    {
-                        road = a.road,
-                        splineIndex = a.splineIndex,
-                        curveU = curveUA,
-                        position = positionA,
-                        width = a.width,
-                    };
-                    rawCandidate.anchors[1] = new CandidateAnchor
-                    {
-                        road = b.road,
-                        splineIndex = b.splineIndex,
-                        curveU = curveUB,
-                        position = positionB,
-                        width = b.width,
-                    };
-                    rawCandidates.Add(rawCandidate);
+                    AuthoringSplinePolyline source = sources[span.road];
+                    if (source.road == null) continue;
+                    occurrences.TryGetValue(span.road, out int occurrence);
+                    occurrences[span.road] = occurrence + 1;
+                    float lower = (float)span.StartParameter, upper = (float)span.EndParameter;
+                    AddSolvedBoundary(candidate, source, lower, true, occurrence);
+                    AddSolvedBoundary(candidate, source, upper, false, occurrence);
                 }
+                if (candidate.boundaries.Count(b => b.includeInConnectedRoads) >= 2
+                    && !IsCoveredByExplicitJunction(candidate, explicitCoverages)) result.Add(candidate);
             }
+            return result;
         }
 
-        private static List<ImplicitJunctionCandidate> GroupCandidates(List<RawIntersectionCandidate> rawCandidates)
+        [MenuItem("Tools/Cunning/Roads/Inspect Current Junctions")]
+        internal static void InspectCurrentJunctions()
         {
-            List<ImplicitJunctionCandidate> grouped = new List<ImplicitJunctionCandidate>();
-            foreach (RawIntersectionCandidate rawCandidate in rawCandidates)
-            {
-                ImplicitJunctionCandidate target = null;
-                foreach (ImplicitJunctionCandidate existing in grouped)
-                {
-                    if (!CanMerge(existing, rawCandidate))
-                    {
-                        continue;
-                    }
-
-                    target = existing;
-                    break;
-                }
-
-                if (target == null)
-                {
-                    target = new ImplicitJunctionCandidate();
-                    grouped.Add(target);
-                }
-
-                MergeCandidate(target, rawCandidate);
-            }
-
-            return grouped;
+            var polylines = BuildAuthoringSplinePolylines(CollectEligibleRoads());
+            var roads = BuildSolverRoads(polylines, out var sources);
+            var coverages = BuildExplicitJunctionCoverages();
+            var solved = RoadJunctionSolver.Solve(roads);
+            var snapshot = new {
+                roads = roads.Select(r => new { r.id, r.splineIndex, name = sources[r].road.name, r.closed, r.leftWidth, r.rightWidth,
+                    points = r.points.Select((p, i) => new[] { p.x, p.y, p.z, r.parameters[i] }).ToArray() }).ToArray(),
+                solved = solved.Select(j => new { center = new[] { j.center.x, j.center.y, j.center.z },
+                    spans = j.spans.Select(s => new { s.road.id, s.road.splineIndex, s.start, s.end, s.StartParameter, s.EndParameter }).ToArray() }).ToArray(),
+                explicitCoverages = coverages.Select(c => new { center = new[] { c.center.x, c.center.y, c.center.z }, c.radius,
+                    roads = c.connectedSplines.Select(h => h.ToString()).ToArray() }).ToArray(),
+                acceptedCount = BuildImplicitJunctionCandidates(polylines, coverages).Count,
+                existing = Object.FindObjectsByType<JunctionData>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+                    .Select(j => new { j.name, j.IsImplicitAutoJunction, j.IsPreview, j.ImplicitAutoSignature, mouths = j.connectedRoads.Count }).ToArray()
+            };
+            System.IO.Directory.CreateDirectory("Logs");
+            System.IO.File.WriteAllText("Logs/road-junction-scene-snapshot.json", Newtonsoft.Json.JsonConvert.SerializeObject(snapshot));
+            Debug.Log($"Junction inspection: {roads.Count} splines, {solved.Count} solved regions; snapshot in Logs/road-junction-scene-snapshot.json");
         }
 
-        private static bool CanMerge(ImplicitJunctionCandidate candidate, RawIntersectionCandidate rawCandidate)
+        private static void AddSolvedBoundary(ImplicitJunctionCandidate candidate, AuthoringSplinePolyline source,
+            float curveU, bool lower, int occurrence)
         {
-            if (candidate.anchors.Count == 0)
-            {
-                return true;
-            }
-
-            if (Vector3.Distance(candidate.center, rawCandidate.center) > rawCandidate.mergeRadius)
-            {
-                return false;
-            }
-
-            for (int anchorIndex = 0; anchorIndex < rawCandidate.anchors.Length; anchorIndex++)
-            {
-                CandidateAnchor anchor = rawCandidate.anchors[anchorIndex];
-                if (anchor == null)
-                {
-                    continue;
-                }
-
-                if (candidate.anchors.TryGetValue(anchor.Handle, out CandidateAnchor existingAnchor)
-                    && Mathf.Abs(existingAnchor.curveU - anchor.curveU) > CurveUMergeTolerance)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        private static void MergeCandidate(ImplicitJunctionCandidate candidate, RawIntersectionCandidate rawCandidate)
-        {
-            for (int anchorIndex = 0; anchorIndex < rawCandidate.anchors.Length; anchorIndex++)
-            {
-                CandidateAnchor incomingAnchor = rawCandidate.anchors[anchorIndex];
-                if (incomingAnchor == null)
-                {
-                    continue;
-                }
-
-                RoadSplineHandle handle = incomingAnchor.Handle;
-                if (candidate.anchors.TryGetValue(handle, out CandidateAnchor existingAnchor))
-                {
-                    if (ShouldReplaceMergedAnchor(existingAnchor, incomingAnchor, rawCandidate.center))
-                    {
-                        existingAnchor.curveU = incomingAnchor.curveU;
-                        existingAnchor.position = incomingAnchor.road.EvaluateSplineWorldPosition(incomingAnchor.splineIndex, incomingAnchor.curveU);
-                    }
-                    else
-                    {
-                        existingAnchor.position = existingAnchor.road.EvaluateSplineWorldPosition(existingAnchor.splineIndex, existingAnchor.curveU);
-                    }
-
-                    existingAnchor.width = Mathf.Max(existingAnchor.width, incomingAnchor.width);
-                    continue;
-                }
-
-                candidate.anchors.Add(handle, new CandidateAnchor
-                {
-                    road = incomingAnchor.road,
-                    splineIndex = incomingAnchor.splineIndex,
-                    curveU = incomingAnchor.curveU,
-                    position = incomingAnchor.road.EvaluateSplineWorldPosition(incomingAnchor.splineIndex, incomingAnchor.curveU),
-                    width = incomingAnchor.width,
-                });
-            }
-
-            candidate.center = ComputeCandidateCenter(candidate);
-        }
-
-        private static bool ShouldReplaceMergedAnchor(CandidateAnchor existingAnchor, CandidateAnchor incomingAnchor, Vector3 rawCenter)
-        {
-            float existingDistance = (existingAnchor.position - rawCenter).sqrMagnitude;
-            float incomingDistance = (incomingAnchor.position - rawCenter).sqrMagnitude;
-            return incomingDistance + 1e-6f < existingDistance;
-        }
-
-        private static Vector3 ComputeCandidateCenter(ImplicitJunctionCandidate candidate)
-        {
-            if (candidate == null || candidate.anchors.Count == 0)
-            {
-                return Vector3.zero;
-            }
-
-            Vector3 center = Vector3.zero;
-            foreach (CandidateAnchor anchor in candidate.anchors.Values)
-            {
-                center += anchor.position;
-            }
-
-            return center / candidate.anchors.Count;
+            candidate.boundaries.Add(new BoundaryAnchor {
+                road = source.road, splineIndex = source.splineIndex, curveU = curveU,
+                position = source.road.EvaluateSplineWorldPosition(source.splineIndex, curveU), width = source.width,
+                includeInConnectedRoads = lower ? curveU > CurveUEpsilon : curveU < 1f - CurveUEpsilon,
+                boundaryRole = lower ? RoadMarkerBoundaryRole.LowerCurveU : RoadMarkerBoundaryRole.UpperCurveU,
+                occurrence = occurrence
+            });
         }
 
         private static bool IsCoveredByExplicitJunction(ImplicitJunctionCandidate candidate, List<ExplicitJunctionCoverage> explicitCoverages)
@@ -709,7 +666,7 @@ namespace Unity.Splines.Examples
                 }
 
                 int overlapCount = 0;
-                foreach (RoadSplineHandle handle in candidate.anchors.Keys)
+                foreach (RoadSplineHandle handle in candidate.boundaries.Select(b => b.Handle).Distinct())
                 {
                     if (coverage.connectedSplines.Contains(handle))
                     {
@@ -726,11 +683,44 @@ namespace Unity.Splines.Examples
             return false;
         }
 
-        private static void ApplyCandidates(List<ImplicitJunctionCandidate> candidates, List<JunctionData> existingImplicitJunctions)
+        private static double s_MarkerApplyMilliseconds, s_RoadRefreshMilliseconds, s_JunctionMeshMilliseconds;
+
+        [MenuItem("Tools/Cunning/Roads/Benchmark Current Junction Apply")]
+        private static void BenchmarkCurrentApply()
         {
+            if (IsApplyingChanges || s_PendingSolve != null || s_FlushPending)
+                throw new InvalidOperationException("Wait for the current road solve before benchmarking application.");
+            if (s_AppliedCandidates.Count == 0)
+                throw new InvalidOperationException("No solved junction candidates available.");
+            var candidates = s_AppliedCandidates.Values.ToList();
+            var existing = s_AppliedCandidates.Keys.Where(j => j != null).ToList();
+            var samples = new List<object>();
+            try
+            {
+                IsApplyingChanges = true;
+                for (int i = 0; i < 3; i++)
+                {
+                    s_AppliedCandidates.Clear();
+                    int collectionsBefore = GC.CollectionCount(0);
+                    RoadRuntimePerformance.Consume();
+                    ApplyCandidates(candidates, existing);
+                    int gen0Collections = GC.CollectionCount(0) - collectionsBefore;
+                    samples.Add(new { gen0Collections, junctions = s_UpdatedJunctionCount, markersMilliseconds = s_MarkerApplyMilliseconds,
+                        roadsMilliseconds = s_RoadRefreshMilliseconds, meshesMilliseconds = s_JunctionMeshMilliseconds, phases = RoadRuntimePerformance.Consume() });
+                }
+                System.IO.File.WriteAllText("Logs/road-junction-apply-benchmark.json", Newtonsoft.Json.JsonConvert.SerializeObject(samples));
+            }
+            finally { IsApplyingChanges = false; }
+        }
+
+        private static void ApplyCandidates(List<ImplicitJunctionCandidate> candidates, List<JunctionData> existingImplicitJunctions, Transform outputRoot = null)
+        {
+            var phaseWatch = System.Diagnostics.Stopwatch.StartNew();
             Dictionary<LoftRoadBehaviour, HashSet<int>> dirtyRoads = new Dictionary<LoftRoadBehaviour, HashSet<int>>();
             List<JunctionData> remaining = new List<JunctionData>(existingImplicitJunctions);
-            Transform roadDataRoot = GetOrCreateRoadDataRoot();
+            Transform roadDataRoot = outputRoot != null ? outputRoot : GetOrCreateRoadDataRoot();
+            var changed = new List<(JunctionData junction, ImplicitJunctionCandidate candidate)>();
+            var currentInputs = CaptureCandidateRoadInputs(candidates);
 
             foreach (ImplicitJunctionCandidate candidate in candidates)
             {
@@ -743,11 +733,59 @@ namespace Unity.Splines.Examples
                 }
 
                 remaining.Remove(junction);
+                if (CanReuseAppliedCandidate(junction, candidate, currentInputs)) continue;
                 ApplyCandidateToJunction(candidate, junction, dirtyRoads);
+                changed.Add((junction, candidate));
             }
 
             DestroyImplicitJunctions(remaining, dirtyRoads);
+            s_MarkerApplyMilliseconds = phaseWatch.Elapsed.TotalMilliseconds;
+            if (outputRoot == null && changed.Count > 0)
+            {
+                var junctions = Object.FindObjectsOfType<JunctionData>().Where(junction => !junction.IsPreview).ToArray();
+                if (CommitEditableSegments(CollectEligibleRoads(), junctions, true)) return;
+            }
+
+            phaseWatch.Restart();
             RefreshDirtyRoads(dirtyRoads);
+            s_RoadRefreshMilliseconds = phaseWatch.Elapsed.TotalMilliseconds;
+            phaseWatch.Restart();
+            s_UpdatedJunctionCount = changed.Count;
+            foreach (var item in changed)
+            {
+                item.junction.UpdateJunctionMesh();
+                s_AppliedCandidates[item.junction] = item.candidate;
+            }
+            s_JunctionMeshMilliseconds = phaseWatch.Elapsed.TotalMilliseconds;
+            foreach (var junction in s_AppliedCandidates.Keys.Where(j => j == null).ToArray()) s_AppliedCandidates.Remove(junction);
+            s_AppliedRoadInputs = changed.Count > 0 || remaining.Count > 0 ? CaptureCandidateRoadInputs(candidates) : currentInputs;
+        }
+
+        private static Dictionary<RoadSplineHandle, ulong> CaptureCandidateRoadInputs(List<ImplicitJunctionCandidate> candidates)
+        {
+            var inputs = new Dictionary<RoadSplineHandle, ulong>();
+            foreach (var candidate in candidates)
+                foreach (var boundary in candidate.boundaries)
+                    if (!inputs.ContainsKey(boundary.Handle))
+                        inputs.Add(boundary.Handle, boundary.road.ComputeSplineInputFingerprint(boundary.splineIndex));
+            return inputs;
+        }
+
+        private static bool CanReuseAppliedCandidate(JunctionData junction, ImplicitJunctionCandidate candidate,
+            Dictionary<RoadSplineHandle, ulong> currentInputs)
+        {
+            if (!s_AppliedCandidates.TryGetValue(junction, out var previous)
+                || !previous.center.Equals(candidate.center) || previous.boundaries.Count != candidate.boundaries.Count) return false;
+            for (int i = 0; i < candidate.boundaries.Count; i++)
+            {
+                BoundaryAnchor current = candidate.boundaries[i], old = previous.boundaries[i];
+                if (current.road != old.road || current.splineIndex != old.splineIndex || current.curveU != old.curveU
+                    || !current.position.Equals(old.position) || current.width != old.width || current.boundaryRole != old.boundaryRole
+                    || current.occurrence != old.occurrence || current.includeInConnectedRoads != old.includeInConnectedRoads) return false;
+                if (!s_AppliedRoadInputs.TryGetValue(current.Handle, out ulong previousInput)
+                    || previousInput != currentInputs[current.Handle]) return false;
+            }
+            return true;
         }
 
         private static JunctionData FindBestExistingMatch(ImplicitJunctionCandidate candidate, List<JunctionData> existingJunctions)
@@ -800,7 +838,7 @@ namespace Unity.Splines.Examples
 
             }
 
-            List<BoundaryAnchor> boundaryAnchors = BuildBoundaryAnchors(candidate, junction);
+            List<BoundaryAnchor> boundaryAnchors = candidate.boundaries;
             List<BoundaryAnchor> connectedRoadAnchors = boundaryAnchors
                 .Where(anchor => anchor.includeInConnectedRoads)
                 .OrderBy(anchor => Mathf.Atan2(anchor.position.z - candidate.center.z, anchor.position.x - candidate.center.x))
@@ -817,24 +855,13 @@ namespace Unity.Splines.Examples
             HashSet<RoadSplineHandle> newHandles = new HashSet<RoadSplineHandle>();
             Dictionary<RoadSplineHandle, LoftRoadBehaviour> handleRoads = new Dictionary<RoadSplineHandle, LoftRoadBehaviour>();
             Dictionary<RoadSplineHandle, HashSet<long>> usedMarkerIdsByHandle = new Dictionary<RoadSplineHandle, HashSet<long>>();
-            Dictionary<(long roadId, int splineIndex, RoadMarkerBoundaryRole boundaryRole, int endpointSide), (long markerId, float cachedCurveU, int preferredKnotIndex)> markerBindings =
-                new Dictionary<(long roadId, int splineIndex, RoadMarkerBoundaryRole boundaryRole, int endpointSide), (long markerId, float cachedCurveU, int preferredKnotIndex)>();
+            var markerBindings = new Dictionary<BoundaryAnchor, (long markerId, float cachedCurveU, int preferredKnotIndex)>();
 
             for (int anchorIndex = 0; anchorIndex < boundaryAnchors.Count; anchorIndex++)
             {
                 BoundaryAnchor anchor = boundaryAnchors[anchorIndex];
-                long markerId = anchor.markerId;
-                if (markerId == 0
-                    || !anchor.road.TryGetRoadMarker(markerId, out RoadMarker existingMarker)
-                    || existingMarker == null
-                    || existingMarker.junctionRef != junction
-                    || existingMarker.splineIndex != anchor.splineIndex
-                    || !existingMarker.isPinnedToKnot
-                    || !existingMarker.isGeneratedBoundaryControl
-                    || existingMarker.boundaryRole != anchor.boundaryRole)
-                {
-                    markerId = EnsureImplicitBoundaryControlMarker(anchor, junction);
-                }
+                long markerId = anchor.road.EnsureJunctionMarkerAtCurveU(
+                    anchor.splineIndex, anchor.curveU, junction, true, anchor.boundaryRole, anchor.occurrence);
 
                 float cachedCurveU = anchor.curveU;
                 int cachedPreferredKnotIndex = 0;
@@ -846,7 +873,7 @@ namespace Unity.Splines.Examples
                     anchor.position = anchor.road.EvaluateSplineWorldPosition(anchor.splineIndex, marker.curveU);
                 }
 
-                markerBindings[GetBoundaryBindingKey(anchor)] = (markerId, cachedCurveU, cachedPreferredKnotIndex);
+                markerBindings[anchor] = (markerId, cachedCurveU, cachedPreferredKnotIndex);
                 if (!usedMarkerIdsByHandle.TryGetValue(anchor.Handle, out HashSet<long> usedMarkerIds))
                 {
                     usedMarkerIds = new HashSet<long>();
@@ -867,7 +894,7 @@ namespace Unity.Splines.Examples
             {
                 BoundaryAnchor anchor = connectedRoadAnchors[anchorIndex];
                 (long markerId, float cachedCurveU, int preferredKnotIndex) binding =
-                    markerBindings[GetBoundaryBindingKey(anchor)];
+                    markerBindings[anchor];
 
                 junction.connectedRoads.Add(new JunctionData.ConnectedRoad
                 {
@@ -936,30 +963,6 @@ namespace Unity.Splines.Examples
             EditorUtility.SetDirty(junction);
         }
 
-        private static (long roadId, int splineIndex, RoadMarkerBoundaryRole boundaryRole, int endpointSide) GetBoundaryBindingKey(BoundaryAnchor anchor)
-        {
-            return (
-                anchor.road.StableRoadId,
-                anchor.splineIndex,
-                anchor.boundaryRole,
-                ResolveBoundaryEndpointSide(anchor.boundaryRole, anchor.curveU));
-        }
-
-        private static int ResolveBoundaryEndpointSide(RoadMarkerBoundaryRole boundaryRole, float curveU)
-        {
-            if (boundaryRole == RoadMarkerBoundaryRole.LowerCurveU)
-            {
-                return 0;
-            }
-
-            if (boundaryRole == RoadMarkerBoundaryRole.UpperCurveU)
-            {
-                return 1;
-            }
-
-            return curveU >= 0.5f ? 1 : 0;
-        }
-
         private static void RealignConnectedRoadCaches(JunctionData junction)
         {
             if (junction?.connectedRoads == null)
@@ -1004,1016 +1007,6 @@ namespace Unity.Splines.Examples
             }
         }
 
-        private static List<BoundaryAnchor> BuildBoundaryAnchors(ImplicitJunctionCandidate candidate, JunctionData junction)
-        {
-            List<BoundaryAnchor> anchors = new List<BoundaryAnchor>();
-            Dictionary<RoadSplineHandle, SplineArcProfile> arcProfiles = new Dictionary<RoadSplineHandle, SplineArcProfile>();
-            Dictionary<RoadSplineHandle, BoundaryProbeLine> probeLines = new Dictionary<RoadSplineHandle, BoundaryProbeLine>();
-            foreach (CandidateAnchor candidateAnchor in candidate.anchors.Values)
-            {
-                if (candidateAnchor?.road == null)
-                {
-                    continue;
-                }
-
-                if (TryAppendPinnedBoundaryAnchors(junction, candidateAnchor, anchors))
-                {
-                    continue;
-                }
-
-                if (TryAppendProbeBoundaryAnchors(candidate, candidateAnchor, anchors, arcProfiles, probeLines))
-                {
-                    continue;
-                }
-
-                AppendCutbackBoundaryAnchors(candidate, candidateAnchor, anchors, arcProfiles);
-            }
-
-            return anchors;
-        }
-
-        private static bool TryAppendPinnedBoundaryAnchors(
-            JunctionData junction,
-            CandidateAnchor candidateAnchor,
-            List<BoundaryAnchor> anchors)
-        {
-            if (junction == null || candidateAnchor?.road?.RoadMarkers == null)
-            {
-                return false;
-            }
-
-            List<RoadMarker> pinnedMarkers = candidateAnchor.road.RoadMarkers
-                .Where(marker =>
-                    marker != null &&
-                    marker.kind == RoadMarkerKind.Junction &&
-                    marker.junctionRef == junction &&
-                    marker.splineIndex == candidateAnchor.splineIndex &&
-                    marker.isPinnedToKnot &&
-                    marker.isGeneratedBoundaryControl)
-                .OrderBy(marker => marker.curveU)
-                .ToList();
-
-            if (pinnedMarkers.Count == 0)
-            {
-                return false;
-            }
-
-            List<RoadMarker> selectedMarkers = SelectPinnedBoundaryMarkers(pinnedMarkers, candidateAnchor.curveU);
-            if (selectedMarkers.Count == 0)
-            {
-                return false;
-            }
-
-            if (selectedMarkers.Count == 1 && !IsEndpointCurveU(selectedMarkers[0].curveU))
-            {
-                RoadMarker marker = selectedMarkers[0];
-                AddBoundaryAnchor(
-                    anchors,
-                    candidateAnchor,
-                    marker.curveU,
-                    candidateAnchor.road.EvaluateSplineWorldPosition(candidateAnchor.splineIndex, marker.curveU),
-                    true,
-                    marker.markerId,
-                    marker.boundaryRole);
-                return true;
-            }
-
-            RoadMarker firstMarker = selectedMarkers[0];
-            RoadMarker lastMarker = selectedMarkers[selectedMarkers.Count - 1];
-            bool includeFirst = !IsEndpointCurveU(firstMarker.curveU);
-            bool includeLast = !IsEndpointCurveU(lastMarker.curveU);
-            if (!includeFirst && !includeLast)
-            {
-                includeFirst = true;
-                includeLast = Mathf.Abs(lastMarker.curveU - firstMarker.curveU) > CurveUEpsilon;
-            }
-
-            AddBoundaryAnchor(
-                anchors,
-                candidateAnchor,
-                firstMarker.curveU,
-                candidateAnchor.road.EvaluateSplineWorldPosition(candidateAnchor.splineIndex, firstMarker.curveU),
-                includeFirst,
-                firstMarker.markerId,
-                firstMarker.boundaryRole);
-
-            if (Mathf.Abs(lastMarker.curveU - firstMarker.curveU) > CurveUEpsilon)
-            {
-                AddBoundaryAnchor(
-                    anchors,
-                    candidateAnchor,
-                    lastMarker.curveU,
-                    candidateAnchor.road.EvaluateSplineWorldPosition(candidateAnchor.splineIndex, lastMarker.curveU),
-                    includeLast,
-                    lastMarker.markerId,
-                    lastMarker.boundaryRole);
-            }
-
-            return true;
-        }
-
-        private static List<RoadMarker> SelectPinnedBoundaryMarkers(List<RoadMarker> pinnedMarkers, float centerCurveU)
-        {
-            List<RoadMarker> selectedMarkers = new List<RoadMarker>(2);
-            if (pinnedMarkers == null || pinnedMarkers.Count == 0)
-            {
-                return selectedMarkers;
-            }
-
-            RoadMarker lowerMarker = pinnedMarkers.FirstOrDefault(marker => marker.boundaryRole == RoadMarkerBoundaryRole.LowerCurveU);
-            RoadMarker upperMarker = pinnedMarkers.FirstOrDefault(marker => marker.boundaryRole == RoadMarkerBoundaryRole.UpperCurveU);
-            List<RoadMarker> endpointMarkers = pinnedMarkers
-                .Where(marker => marker.boundaryRole == RoadMarkerBoundaryRole.Endpoint)
-                .OrderBy(marker => marker.curveU)
-                .ToList();
-
-            if (lowerMarker != null)
-            {
-                selectedMarkers.Add(lowerMarker);
-            }
-
-            if (upperMarker != null && upperMarker != lowerMarker)
-            {
-                selectedMarkers.Add(upperMarker);
-            }
-
-            if (selectedMarkers.Count == 0 && endpointMarkers.Count > 0)
-            {
-                selectedMarkers.Add(endpointMarkers[0]);
-                if (endpointMarkers.Count > 1 && endpointMarkers[endpointMarkers.Count - 1] != endpointMarkers[0])
-                {
-                    selectedMarkers.Add(endpointMarkers[endpointMarkers.Count - 1]);
-                }
-            }
-            else if (selectedMarkers.Count == 1 && endpointMarkers.Count > 0)
-            {
-                RoadMarker complement = endpointMarkers
-                    .OrderBy(marker => Mathf.Abs(marker.curveU - centerCurveU))
-                    .FirstOrDefault(marker => marker != selectedMarkers[0]);
-                if (complement != null)
-                {
-                    selectedMarkers.Add(complement);
-                }
-            }
-
-            if (selectedMarkers.Count > 0)
-            {
-                selectedMarkers.Sort((left, right) => left.curveU.CompareTo(right.curveU));
-                return selectedMarkers;
-            }
-
-            RoadMarker leftMarker = null;
-            RoadMarker rightMarker = null;
-            int nearestIndex = 0;
-            float nearestDistance = float.PositiveInfinity;
-
-            for (int markerIndex = 0; markerIndex < pinnedMarkers.Count; markerIndex++)
-            {
-                RoadMarker marker = pinnedMarkers[markerIndex];
-                if (marker == null)
-                {
-                    continue;
-                }
-
-                float distance = Mathf.Abs(marker.curveU - centerCurveU);
-                if (distance < nearestDistance)
-                {
-                    nearestDistance = distance;
-                    nearestIndex = markerIndex;
-                }
-
-                if (marker.curveU <= centerCurveU + CurveUEpsilon)
-                {
-                    leftMarker = marker;
-                }
-
-                if (rightMarker == null && marker.curveU >= centerCurveU - CurveUEpsilon)
-                {
-                    rightMarker = marker;
-                }
-            }
-
-            leftMarker ??= pinnedMarkers[0];
-            rightMarker ??= pinnedMarkers[pinnedMarkers.Count - 1];
-            if (leftMarker == null && rightMarker == null)
-            {
-                return selectedMarkers;
-            }
-
-            if (leftMarker == rightMarker && pinnedMarkers.Count > 1)
-            {
-                RoadMarker previousMarker = nearestIndex > 0 ? pinnedMarkers[nearestIndex - 1] : null;
-                RoadMarker nextMarker = nearestIndex < pinnedMarkers.Count - 1 ? pinnedMarkers[nearestIndex + 1] : null;
-                if (previousMarker == null)
-                {
-                    rightMarker = nextMarker;
-                }
-                else if (nextMarker == null)
-                {
-                    leftMarker = previousMarker;
-                }
-                else if (Mathf.Abs(previousMarker.curveU - centerCurveU) <= Mathf.Abs(nextMarker.curveU - centerCurveU))
-                {
-                    leftMarker = previousMarker;
-                }
-                else
-                {
-                    rightMarker = nextMarker;
-                }
-            }
-
-            if (leftMarker != null)
-            {
-                selectedMarkers.Add(leftMarker);
-            }
-
-            if (rightMarker != null && rightMarker != leftMarker)
-            {
-                selectedMarkers.Add(rightMarker);
-            }
-
-            selectedMarkers.Sort((left, right) => left.curveU.CompareTo(right.curveU));
-            return selectedMarkers;
-        }
-
-        private static bool TryAppendProbeBoundaryAnchors(
-            ImplicitJunctionCandidate candidate,
-            CandidateAnchor candidateAnchor,
-            List<BoundaryAnchor> anchors,
-            Dictionary<RoadSplineHandle, SplineArcProfile> arcProfiles,
-            Dictionary<RoadSplineHandle, BoundaryProbeLine> probeLines)
-        {
-            if (!TryGetRoadData(candidateAnchor.road, candidateAnchor.splineIndex, out LoftRoadExtensionData roadData))
-            {
-                return false;
-            }
-
-            BoundaryProbeLine sourceLine = GetOrBuildBoundaryProbeLine(candidate, candidateAnchor, roadData, arcProfiles, probeLines);
-            if (sourceLine == null || sourceLine.points.Count < 2)
-            {
-                return false;
-            }
-
-            HashSet<int> connectedIndices = new HashSet<int>();
-            int seedIndex = -1;
-            float bestSeedDistance = float.PositiveInfinity;
-            for (int pointIndex = 0; pointIndex < sourceLine.points.Count; pointIndex++)
-            {
-                BoundaryProbePoint point = sourceLine.points[pointIndex];
-                if (!IsBoundaryProbeConnected(candidate, sourceLine, point, arcProfiles, probeLines))
-                {
-                    continue;
-                }
-
-                connectedIndices.Add(pointIndex);
-                float seedDistance = Mathf.Abs(point.arcDistance - sourceLine.centerDistance);
-                if (seedDistance < bestSeedDistance)
-                {
-                    bestSeedDistance = seedDistance;
-                    seedIndex = pointIndex;
-                }
-            }
-
-            if (seedIndex < 0 || connectedIndices.Count == 0)
-            {
-                return false;
-            }
-
-            int leftIndex = seedIndex;
-            while (leftIndex > 0
-                   && connectedIndices.Contains(leftIndex - 1)
-                   && sourceLine.points[leftIndex].arcDistance - sourceLine.points[leftIndex - 1].arcDistance <= sourceLine.probeStep * 1.75f)
-            {
-                leftIndex--;
-            }
-
-            int rightIndex = seedIndex;
-            while (rightIndex + 1 < sourceLine.points.Count
-                   && connectedIndices.Contains(rightIndex + 1)
-                   && sourceLine.points[rightIndex + 1].arcDistance - sourceLine.points[rightIndex].arcDistance <= sourceLine.probeStep * 1.75f)
-            {
-                rightIndex++;
-            }
-
-            BoundaryProbePoint leftConnected = sourceLine.points[leftIndex];
-            BoundaryProbePoint rightConnected = sourceLine.points[rightIndex];
-            BoundaryProbePoint leftDisconnected = leftIndex > 0 ? sourceLine.points[leftIndex - 1] : null;
-            BoundaryProbePoint rightDisconnected = rightIndex + 1 < sourceLine.points.Count ? sourceLine.points[rightIndex + 1] : null;
-
-            bool hasLeftBoundary = TryResolveProbeBoundaryAnchor(
-                candidate,
-                sourceLine,
-                leftDisconnected,
-                leftConnected,
-                true,
-                arcProfiles,
-                probeLines,
-                out float leftCurveU,
-                out Vector3 leftPosition);
-            bool hasRightBoundary = TryResolveProbeBoundaryAnchor(
-                candidate,
-                sourceLine,
-                rightDisconnected,
-                rightConnected,
-                false,
-                arcProfiles,
-                probeLines,
-                out float rightCurveU,
-                out Vector3 rightPosition);
-
-            if (!hasLeftBoundary)
-            {
-                hasLeftBoundary = TryResolveCutbackFallbackBoundary(sourceLine, true, out leftCurveU, out leftPosition);
-            }
-
-            if (!hasRightBoundary)
-            {
-                hasRightBoundary = TryResolveCutbackFallbackBoundary(sourceLine, false, out rightCurveU, out rightPosition);
-            }
-
-            if (!hasLeftBoundary && !hasRightBoundary)
-            {
-                return false;
-            }
-
-            bool includeLeft = hasLeftBoundary && !IsEndpointCurveU(leftCurveU);
-            bool includeRight = hasRightBoundary && !IsEndpointCurveU(rightCurveU);
-            if (!includeLeft && !includeRight)
-            {
-                includeLeft = hasLeftBoundary;
-                includeRight = hasRightBoundary && (!hasLeftBoundary || Mathf.Abs(rightCurveU - leftCurveU) > CurveUEpsilon);
-            }
-
-            if (hasLeftBoundary)
-            {
-                AddBoundaryAnchor(
-                    anchors,
-                    candidateAnchor,
-                    leftCurveU,
-                    leftPosition,
-                    includeLeft,
-                    0,
-                    ResolveBoundaryRole(leftCurveU, true));
-            }
-
-            if (hasRightBoundary && (!hasLeftBoundary || Mathf.Abs(rightCurveU - leftCurveU) > CurveUEpsilon))
-            {
-                AddBoundaryAnchor(
-                    anchors,
-                    candidateAnchor,
-                    rightCurveU,
-                    rightPosition,
-                    includeRight,
-                    0,
-                    ResolveBoundaryRole(rightCurveU, false));
-            }
-
-            return hasLeftBoundary || hasRightBoundary;
-        }
-
-        private static bool TryResolveProbeBoundaryAnchor(
-            ImplicitJunctionCandidate candidate,
-            BoundaryProbeLine sourceLine,
-            BoundaryProbePoint disconnectedPoint,
-            BoundaryProbePoint connectedPoint,
-            bool isLowerBoundary,
-            Dictionary<RoadSplineHandle, SplineArcProfile> arcProfiles,
-            Dictionary<RoadSplineHandle, BoundaryProbeLine> probeLines,
-            out float refinedCurveU,
-            out Vector3 refinedPosition)
-        {
-            refinedCurveU = 0f;
-            refinedPosition = Vector3.zero;
-            if (sourceLine?.anchor?.road == null || connectedPoint == null)
-            {
-                return false;
-            }
-
-            if (disconnectedPoint == null)
-            {
-                refinedCurveU = connectedPoint.curveU;
-                refinedPosition = connectedPoint.position;
-                return IsEndpointCurveU(refinedCurveU);
-            }
-
-            float disconnectedDistance = disconnectedPoint.arcDistance;
-            float connectedDistance = connectedPoint.arcDistance;
-            if (Mathf.Abs(connectedDistance - disconnectedDistance) <= 1e-5f)
-            {
-                refinedCurveU = connectedPoint.curveU;
-                refinedPosition = connectedPoint.position;
-                return true;
-            }
-
-            for (int iteration = 0; iteration < BoundaryTransitionRefineIterations; iteration++)
-            {
-                float midDistance = (connectedDistance + disconnectedDistance) * 0.5f;
-                float midCurveU = EvaluateCurveUAtArcDistance(sourceLine.profile, midDistance);
-                bool midConnected = EvaluateProbeConnectivityAtCurveU(candidate, sourceLine, midCurveU, arcProfiles, probeLines);
-                if (midConnected)
-                {
-                    connectedDistance = midDistance;
-                }
-                else
-                {
-                    disconnectedDistance = midDistance;
-                }
-            }
-
-            float snappedDistance = connectedDistance;
-            refinedCurveU = EvaluateCurveUAtArcDistance(sourceLine.profile, snappedDistance);
-            refinedPosition = sourceLine.anchor.road.EvaluateSplineWorldPosition(sourceLine.anchor.splineIndex, refinedCurveU);
-            return true;
-        }
-
-        private static bool TryResolveCutbackFallbackBoundary(
-            BoundaryProbeLine sourceLine,
-            bool isLowerBoundary,
-            out float curveU,
-            out Vector3 position)
-        {
-            curveU = 0f;
-            position = Vector3.zero;
-            if (sourceLine?.anchor?.road == null || sourceLine.profile == null)
-            {
-                return false;
-            }
-
-            float distance = isLowerBoundary
-                ? Mathf.Max(0f, sourceLine.centerDistance - sourceLine.cutbackDistance)
-                : Mathf.Min(sourceLine.profile.totalLength, sourceLine.centerDistance + sourceLine.cutbackDistance);
-            curveU = EvaluateCurveUAtArcDistance(sourceLine.profile, distance);
-            position = sourceLine.anchor.road.EvaluateSplineWorldPosition(sourceLine.anchor.splineIndex, curveU);
-            return true;
-        }
-
-        private static bool EvaluateProbeConnectivityAtCurveU(
-            ImplicitJunctionCandidate candidate,
-            BoundaryProbeLine sourceLine,
-            float curveU,
-            Dictionary<RoadSplineHandle, SplineArcProfile> arcProfiles,
-            Dictionary<RoadSplineHandle, BoundaryProbeLine> probeLines)
-        {
-            BoundaryProbePoint point = new BoundaryProbePoint
-            {
-                curveU = Mathf.Clamp01(curveU),
-                arcDistance = EvaluateArcDistanceAtCurveU(sourceLine.profile, curveU),
-                position = sourceLine.anchor.road.EvaluateSplineWorldPosition(sourceLine.anchor.splineIndex, curveU),
-            };
-            return IsBoundaryProbeConnected(candidate, sourceLine, point, arcProfiles, probeLines);
-        }
-
-        private static BoundaryProbeLine GetOrBuildBoundaryProbeLine(
-            ImplicitJunctionCandidate candidate,
-            CandidateAnchor candidateAnchor,
-            LoftRoadExtensionData roadData,
-            Dictionary<RoadSplineHandle, SplineArcProfile> arcProfiles,
-            Dictionary<RoadSplineHandle, BoundaryProbeLine> probeLines)
-        {
-            if (candidateAnchor == null)
-            {
-                return null;
-            }
-
-            if (probeLines.TryGetValue(candidateAnchor.Handle, out BoundaryProbeLine existingLine))
-            {
-                return existingLine;
-            }
-
-            SplineArcProfile profile = GetOrBuildArcProfile(candidateAnchor, arcProfiles);
-            if (profile == null || profile.totalLength <= 1e-5f)
-            {
-                return null;
-            }
-
-            BoundaryProbeLine line = new BoundaryProbeLine
-            {
-                anchor = candidateAnchor,
-                roadData = roadData,
-                profile = profile,
-                centerDistance = EvaluateArcDistanceAtCurveU(profile, candidateAnchor.curveU),
-                cutbackDistance = ResolveAnchorCutbackDistance(candidate, candidateAnchor),
-                probeStep = ResolveBoundaryProbeStep(candidateAnchor, roadData)
-            };
-
-            float padding = Mathf.Max(line.probeStep, candidateAnchor.width * 0.1f);
-            float startDistance = Mathf.Max(0f, line.centerDistance - line.cutbackDistance - padding);
-            float endDistance = Mathf.Min(profile.totalLength, line.centerDistance + line.cutbackDistance + padding);
-
-            AppendBoundaryProbePointAtArcDistance(line, startDistance);
-            for (float distance = startDistance + line.probeStep; distance < endDistance - line.probeStep * 0.5f; distance += line.probeStep)
-            {
-                AppendBoundaryProbePointAtArcDistance(line, distance);
-            }
-
-            AppendBoundaryProbePointAtArcDistance(line, line.centerDistance);
-            AppendBoundaryProbePointAtArcDistance(line, endDistance);
-
-            IReadOnlyList<Spline> splines = candidateAnchor.road.Container?.Splines;
-            if (splines != null && candidateAnchor.splineIndex >= 0 && candidateAnchor.splineIndex < splines.Count)
-            {
-                Spline spline = splines[candidateAnchor.splineIndex];
-                if (spline != null)
-                {
-                    for (int knotIndex = 0; knotIndex < spline.Count; knotIndex++)
-                    {
-                        float knotCurveU = LoftRoadBehaviour.ComputeKnotCurveU(spline, knotIndex);
-                        float knotDistance = EvaluateArcDistanceAtCurveU(profile, knotCurveU);
-                        if (knotDistance + CurveUEpsilon < startDistance || knotDistance - CurveUEpsilon > endDistance)
-                        {
-                            continue;
-                        }
-
-                        AppendBoundaryProbePointAtCurveU(line, knotCurveU);
-                    }
-                }
-            }
-
-            line.points.Sort((left, right) => left.arcDistance.CompareTo(right.arcDistance));
-            probeLines[candidateAnchor.Handle] = line;
-            return line;
-        }
-
-        private static float ResolveBoundaryProbeStep(CandidateAnchor candidateAnchor, LoftRoadExtensionData roadData)
-        {
-            return ResolveImplicitJunctionSampleInterval(roadData);
-        }
-
-        private static void AppendBoundaryProbePointAtArcDistance(BoundaryProbeLine line, float arcDistance)
-        {
-            if (line?.profile == null)
-            {
-                return;
-            }
-
-            float clampedDistance = Mathf.Clamp(arcDistance, 0f, line.profile.totalLength);
-            float curveU = EvaluateCurveUAtArcDistance(line.profile.curveUs, line.profile.cumulativeLengths, clampedDistance);
-            AppendBoundaryProbePoint(line, curveU);
-        }
-
-        private static void AppendBoundaryProbePointAtCurveU(BoundaryProbeLine line, float curveU)
-        {
-            AppendBoundaryProbePoint(line, curveU);
-        }
-
-        private static void AppendBoundaryProbePoint(BoundaryProbeLine line, float curveU)
-        {
-            if (line?.anchor?.road == null)
-            {
-                return;
-            }
-
-            float clampedCurveU = Mathf.Clamp01(curveU);
-            for (int pointIndex = 0; pointIndex < line.points.Count; pointIndex++)
-            {
-                if (Mathf.Abs(line.points[pointIndex].curveU - clampedCurveU) <= CurveUEpsilon)
-                {
-                    return;
-                }
-            }
-
-            line.points.Add(new BoundaryProbePoint
-            {
-                curveU = clampedCurveU,
-                arcDistance = EvaluateArcDistanceAtCurveU(line.profile, clampedCurveU),
-                position = line.anchor.road.EvaluateSplineWorldPosition(line.anchor.splineIndex, clampedCurveU)
-            });
-        }
-
-        private static bool IsBoundaryProbeConnected(
-            ImplicitJunctionCandidate candidate,
-            BoundaryProbeLine sourceLine,
-            BoundaryProbePoint sourcePoint,
-            Dictionary<RoadSplineHandle, SplineArcProfile> arcProfiles,
-            Dictionary<RoadSplineHandle, BoundaryProbeLine> probeLines)
-        {
-            foreach (CandidateAnchor otherAnchor in candidate.anchors.Values)
-            {
-                if (otherAnchor == null
-                    || otherAnchor.Handle.Equals(sourceLine.anchor.Handle)
-                    || !TryGetRoadData(otherAnchor.road, otherAnchor.splineIndex, out LoftRoadExtensionData otherRoadData))
-                {
-                    continue;
-                }
-
-                BoundaryProbeLine otherLine = GetOrBuildBoundaryProbeLine(candidate, otherAnchor, otherRoadData, arcProfiles, probeLines);
-                if (otherLine == null)
-                {
-                    continue;
-                }
-
-                for (int pointIndex = 0; pointIndex < otherLine.points.Count; pointIndex++)
-                {
-                    if (ShouldConnectSamplePoints(
-                            sourcePoint.position,
-                            sourceLine.roadData,
-                            otherLine.points[pointIndex].position,
-                            otherRoadData,
-                            ImplicitJunctionShapeRangeScale))
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
-
-        private static bool AppendBoundaryAnchorsFromOrderedPoints(
-            CandidateAnchor candidateAnchor,
-            List<(float curveU, Vector3 position)> orderedPoints,
-            List<BoundaryAnchor> anchors)
-        {
-            if (orderedPoints == null || orderedPoints.Count == 0)
-            {
-                return false;
-            }
-
-            if (orderedPoints.Count == 1 && !IsEndpointCurveU(orderedPoints[0].curveU))
-            {
-                return false;
-            }
-
-            (float curveU, Vector3 position) first = orderedPoints[0];
-            (float curveU, Vector3 position) last = orderedPoints[orderedPoints.Count - 1];
-            bool includeFirst = !IsEndpointCurveU(first.curveU);
-            bool includeLast = !IsEndpointCurveU(last.curveU);
-            if (!includeFirst && !includeLast)
-            {
-                includeFirst = true;
-                includeLast = Mathf.Abs(last.curveU - first.curveU) > CurveUEpsilon;
-            }
-
-            AddBoundaryAnchor(
-                anchors,
-                candidateAnchor,
-                first.curveU,
-                first.position,
-                includeFirst,
-                0,
-                ResolveBoundaryRole(first.curveU, true));
-            if (Mathf.Abs(last.curveU - first.curveU) > CurveUEpsilon)
-            {
-                AddBoundaryAnchor(
-                    anchors,
-                    candidateAnchor,
-                    last.curveU,
-                    last.position,
-                    includeLast,
-                    0,
-                    ResolveBoundaryRole(last.curveU, false));
-            }
-
-            return true;
-        }
-
-        private static void AppendCutbackBoundaryAnchors(
-            ImplicitJunctionCandidate candidate,
-            CandidateAnchor candidateAnchor,
-            List<BoundaryAnchor> anchors,
-            Dictionary<RoadSplineHandle, SplineArcProfile> arcProfiles)
-        {
-            float cutbackDistance = ResolveAnchorCutbackDistance(candidate, candidateAnchor);
-            SplineArcProfile profile = GetOrBuildArcProfile(candidateAnchor, arcProfiles);
-            if (profile == null || profile.totalLength <= 1e-5f)
-            {
-                AddBoundaryAnchor(
-                    anchors,
-                    candidateAnchor,
-                    candidateAnchor.curveU,
-                    candidateAnchor.position,
-                    true,
-                    0,
-                    ResolveBoundaryRole(candidateAnchor.curveU, candidateAnchor.curveU <= 0.5f));
-                return;
-            }
-
-            float centerDistance = EvaluateArcDistanceAtCurveU(profile, candidateAnchor.curveU);
-            float leftDistance = Mathf.Max(0f, centerDistance - cutbackDistance);
-            float rightDistance = Mathf.Min(profile.totalLength, centerDistance + cutbackDistance);
-            float leftCurveU = EvaluateCurveUAtArcDistance(profile, leftDistance);
-            float rightCurveU = EvaluateCurveUAtArcDistance(profile, rightDistance);
-            bool leftIsEndpoint = leftDistance <= ImplicitJunctionEndpointDistanceEpsilon || leftCurveU <= CurveUEpsilon;
-            bool rightIsEndpoint = rightDistance >= profile.totalLength - ImplicitJunctionEndpointDistanceEpsilon || rightCurveU >= 1f - CurveUEpsilon;
-
-            bool includeLeft = !leftIsEndpoint;
-            bool includeRight = !rightIsEndpoint;
-            if (!includeLeft && !includeRight)
-            {
-                includeLeft = true;
-                includeRight = Mathf.Abs(rightCurveU - leftCurveU) > CurveUEpsilon;
-            }
-
-            AddBoundaryAnchor(
-                anchors,
-                candidateAnchor,
-                leftCurveU,
-                candidateAnchor.road.EvaluateSplineWorldPosition(candidateAnchor.splineIndex, leftCurveU),
-                includeLeft,
-                0,
-                ResolveBoundaryRole(leftCurveU, true));
-
-            AddBoundaryAnchor(
-                anchors,
-                candidateAnchor,
-                rightCurveU,
-                candidateAnchor.road.EvaluateSplineWorldPosition(candidateAnchor.splineIndex, rightCurveU),
-                includeRight,
-                0,
-                ResolveBoundaryRole(rightCurveU, false));
-        }
-
-        private static void AddBoundaryAnchor(
-            List<BoundaryAnchor> anchors,
-            CandidateAnchor source,
-            float curveU,
-            Vector3 position,
-            bool includeInConnectedRoads,
-            long markerId,
-            RoadMarkerBoundaryRole boundaryRole)
-        {
-            curveU = Mathf.Clamp01(curveU);
-            int resolvedCurveIndex = -1;
-            float resolvedLocalT = -1f;
-            if (source?.road != null
-                && source.road.TryResolveSplineTargetAtCurveU(source.splineIndex, curveU, out int existingKnotIndex, out int curveIndex, out float localT))
-            {
-                resolvedCurveIndex = curveIndex;
-                resolvedLocalT = localT;
-                if (existingKnotIndex >= 0
-                    && source.road.Container?.Splines != null
-                    && source.splineIndex >= 0
-                    && source.splineIndex < source.road.Container.Splines.Count)
-                {
-                    Spline spline = source.road.Container.Splines[source.splineIndex];
-                    curveU = LoftRoadBehaviour.ComputeKnotCurveU(spline, existingKnotIndex);
-                }
-
-                position = source.road.EvaluateSplineWorldPosition(source.splineIndex, curveU);
-            }
-
-            for (int index = 0; index < anchors.Count; index++)
-            {
-                BoundaryAnchor existing = anchors[index];
-                if (existing.road != source.road || existing.splineIndex != source.splineIndex)
-                {
-                    continue;
-                }
-
-                bool sameBoundaryIdentity = existing.boundaryRole == boundaryRole
-                    && (boundaryRole != RoadMarkerBoundaryRole.Endpoint
-                        || ResolveBoundaryEndpointSide(existing.boundaryRole, existing.curveU) == ResolveBoundaryEndpointSide(boundaryRole, curveU));
-                if (!sameBoundaryIdentity && Mathf.Abs(existing.curveU - curveU) > CurveUEpsilon)
-                {
-                    continue;
-                }
-
-                existing.width = Mathf.Max(existing.width, source.width);
-                existing.curveU = curveU;
-                existing.position = position;
-                existing.includeInConnectedRoads |= includeInConnectedRoads;
-                existing.resolvedCurveIndex = resolvedCurveIndex;
-                existing.resolvedLocalT = resolvedLocalT;
-                if (existing.markerId == 0)
-                {
-                    existing.markerId = markerId;
-                }
-
-                if (existing.boundaryRole == RoadMarkerBoundaryRole.None
-                    || (existing.boundaryRole == RoadMarkerBoundaryRole.Endpoint && boundaryRole != RoadMarkerBoundaryRole.None))
-                {
-                    existing.boundaryRole = boundaryRole;
-                }
-                return;
-            }
-
-            anchors.Add(new BoundaryAnchor
-            {
-                road = source.road,
-                splineIndex = source.splineIndex,
-                curveU = curveU,
-                position = position,
-                width = source.width,
-                includeInConnectedRoads = includeInConnectedRoads,
-                markerId = markerId,
-                boundaryRole = boundaryRole,
-                resolvedCurveIndex = resolvedCurveIndex,
-                resolvedLocalT = resolvedLocalT,
-            });
-        }
-
-        private static RoadMarkerBoundaryRole ResolveBoundaryRole(float curveU, bool isLowerBoundary)
-        {
-            if (IsEndpointCurveU(curveU))
-            {
-                return RoadMarkerBoundaryRole.Endpoint;
-            }
-
-            return isLowerBoundary ? RoadMarkerBoundaryRole.LowerCurveU : RoadMarkerBoundaryRole.UpperCurveU;
-        }
-
-        private static long EnsureImplicitBoundaryControlMarker(BoundaryAnchor anchor, JunctionData junction)
-        {
-            if (anchor?.road == null)
-            {
-                return 0;
-            }
-
-            long markerId = anchor.markerId;
-            if (markerId != 0
-                && anchor.road.TryGetRoadMarker(markerId, out RoadMarker existingMarker)
-                && existingMarker != null
-                && existingMarker.junctionRef == junction
-                && existingMarker.splineIndex == anchor.splineIndex
-                && existingMarker.isPinnedToKnot
-                && existingMarker.isGeneratedBoundaryControl
-                && existingMarker.boundaryRole == anchor.boundaryRole)
-            {
-                return markerId;
-            }
-
-            if (anchor.resolvedCurveIndex < 0
-                || anchor.resolvedLocalT < 0f
-                || !anchor.road.TryResolveSplineTargetAtCurveU(
-                    anchor.splineIndex,
-                    anchor.curveU,
-                    out _,
-                    out anchor.resolvedCurveIndex,
-                    out anchor.resolvedLocalT))
-            {
-                return 0;
-            }
-
-            return anchor.road.EnsureJunctionMarkerAtResolvedSplineTarget(
-                anchor.splineIndex,
-                anchor.curveU,
-                anchor.resolvedCurveIndex,
-                anchor.resolvedLocalT,
-                junction,
-                true,
-                anchor.boundaryRole);
-        }
-
-        private static float ResolveAnchorCutbackDistance(ImplicitJunctionCandidate candidate, CandidateAnchor anchor)
-        {
-            float cutbackDistance = Mathf.Max(ImplicitJunctionMinCutback, anchor.width * 0.5f);
-            Vector3 anchorTangent = anchor.road.EvaluateSplineWorldTangent(anchor.splineIndex, anchor.curveU);
-            anchorTangent.y = 0f;
-            if (anchorTangent.sqrMagnitude <= 1e-5f)
-            {
-                return cutbackDistance + ImplicitJunctionCutbackMargin;
-            }
-
-            anchorTangent.Normalize();
-            foreach (CandidateAnchor otherAnchor in candidate.anchors.Values)
-            {
-                if (otherAnchor == null || otherAnchor == anchor)
-                {
-                    continue;
-                }
-
-                Vector3 otherTangent = otherAnchor.road.EvaluateSplineWorldTangent(otherAnchor.splineIndex, otherAnchor.curveU);
-                otherTangent.y = 0f;
-                if (otherTangent.sqrMagnitude <= 1e-5f)
-                {
-                    continue;
-                }
-
-                otherTangent.Normalize();
-                float dot = Mathf.Abs(Vector3.Dot(anchorTangent, otherTangent));
-                float sin = Mathf.Sqrt(Mathf.Clamp01(1f - dot * dot));
-                sin = Mathf.Max(ImplicitJunctionMinCrossSin, sin);
-                cutbackDistance = Mathf.Max(cutbackDistance, otherAnchor.width * 0.5f / sin);
-            }
-
-            return cutbackDistance + ImplicitJunctionCutbackMargin;
-        }
-
-        private static bool TryGetRoadData(LoftRoadBehaviour road, int splineIndex, out LoftRoadExtensionData roadData)
-        {
-            roadData = null;
-            return road != null
-                && road.RoadExtensionDatas != null
-                && splineIndex >= 0
-                && splineIndex < road.RoadExtensionDatas.Count
-                && (roadData = road.RoadExtensionDatas[splineIndex]) != null;
-        }
-
-        private static float GetJunctionConnectionRange(
-            LoftRoadExtensionData roadData,
-            float rangeScale)
-        {
-            if (roadData == null)
-            {
-                return 0f;
-            }
-
-            float roadWidth = Mathf.Max(0f, roadData.WidthValue);
-            float sidewalkWidth = Mathf.Max(0f, roadData.SidewalkWidthValue);
-            return Mathf.Max(0.001f, (roadWidth + sidewalkWidth) * Mathf.Max(0.001f, rangeScale));
-        }
-
-        private static bool ShouldConnectSamplePoints(
-            Vector3 point,
-            LoftRoadExtensionData roadData,
-            Vector3 otherPoint,
-            LoftRoadExtensionData otherRoadData,
-            float rangeScale)
-        {
-            if (roadData == null || otherRoadData == null)
-            {
-                return false;
-            }
-
-            Vector3 dir = otherPoint - point;
-            if (Mathf.Abs(dir.y) >= IntersectionHeightThreshold)
-            {
-                return false;
-            }
-
-            float connectionRange = Mathf.Max(
-                GetJunctionConnectionRange(roadData, rangeScale),
-                GetJunctionConnectionRange(otherRoadData, rangeScale));
-
-            return dir.magnitude < connectionRange;
-        }
-
-        private static Vector3 ToVector3(float3 position)
-        {
-            return new Vector3(position.x, position.y, position.z);
-        }
-
-        private static SplineArcProfile GetOrBuildArcProfile(
-            CandidateAnchor anchor,
-            Dictionary<RoadSplineHandle, SplineArcProfile> cache)
-        {
-            RoadSplineHandle handle = anchor.Handle;
-            if (cache.TryGetValue(handle, out SplineArcProfile profile))
-            {
-                return profile;
-            }
-
-            profile = new SplineArcProfile();
-            float estimatedLength = EstimateSplineLength(anchor.road, anchor.splineIndex, 96);
-            int resolution = Mathf.Clamp(Mathf.CeilToInt(Mathf.Max(estimatedLength, 1f) / 0.5f), 32, 512);
-            Vector3 previous = anchor.road.EvaluateSplineWorldPosition(anchor.splineIndex, 0f);
-            float accumulatedLength = 0f;
-            profile.curveUs.Add(0f);
-            profile.cumulativeLengths.Add(0f);
-
-            for (int stepIndex = 1; stepIndex <= resolution; stepIndex++)
-            {
-                float curveU = stepIndex / (float)resolution;
-                Vector3 current = anchor.road.EvaluateSplineWorldPosition(anchor.splineIndex, curveU);
-                accumulatedLength += Vector3.Distance(previous, current);
-                profile.curveUs.Add(curveU);
-                profile.cumulativeLengths.Add(accumulatedLength);
-                previous = current;
-            }
-
-            profile.totalLength = accumulatedLength;
-            cache.Add(handle, profile);
-            return profile;
-        }
-
-        private static float EvaluateArcDistanceAtCurveU(SplineArcProfile profile, float curveU)
-        {
-            if (profile == null || profile.curveUs.Count == 0)
-            {
-                return 0f;
-            }
-
-            curveU = Mathf.Clamp01(curveU);
-            if (curveU <= 0f)
-            {
-                return 0f;
-            }
-
-            if (curveU >= 1f)
-            {
-                return profile.totalLength;
-            }
-
-            int upperIndex = 1;
-            while (upperIndex < profile.curveUs.Count && profile.curveUs[upperIndex] < curveU)
-            {
-                upperIndex++;
-            }
-
-            if (upperIndex >= profile.curveUs.Count)
-            {
-                return profile.totalLength;
-            }
-
-            int lowerIndex = Mathf.Max(0, upperIndex - 1);
-            float lowerCurveU = profile.curveUs[lowerIndex];
-            float upperCurveU = profile.curveUs[upperIndex];
-            float lerp = upperCurveU - lowerCurveU > 1e-5f
-                ? Mathf.InverseLerp(lowerCurveU, upperCurveU, curveU)
-                : 0f;
-            return Mathf.Lerp(profile.cumulativeLengths[lowerIndex], profile.cumulativeLengths[upperIndex], lerp);
-        }
-
         private static float EvaluateCurveUAtArcDistance(List<float> curveUs, List<float> cumulativeLengths, float targetDistance)
         {
             if (curveUs == null || cumulativeLengths == null || curveUs.Count == 0 || curveUs.Count != cumulativeLengths.Count)
@@ -2032,11 +1025,7 @@ namespace Unity.Splines.Examples
                 return curveUs[curveUs.Count - 1];
             }
 
-            int upperIndex = 1;
-            while (upperIndex < cumulativeLengths.Count && cumulativeLengths[upperIndex] < targetDistance)
-            {
-                upperIndex++;
-            }
+            int upperIndex = RoadArcLengthLookup.FindUpperSample(cumulativeLengths, targetDistance);
 
             if (upperIndex >= cumulativeLengths.Count)
             {
@@ -2050,43 +1039,6 @@ namespace Unity.Splines.Examples
                 ? Mathf.InverseLerp(lowerDistance, upperDistance, targetDistance)
                 : 0f;
             return Mathf.Lerp(curveUs[lowerIndex], curveUs[upperIndex], lerp);
-        }
-
-        private static float EvaluateCurveUAtArcDistance(SplineArcProfile profile, float targetDistance)
-        {
-            if (profile == null || profile.curveUs.Count == 0)
-            {
-                return 0f;
-            }
-
-            if (targetDistance <= 0f)
-            {
-                return profile.curveUs[0];
-            }
-
-            if (targetDistance >= profile.totalLength)
-            {
-                return profile.curveUs[profile.curveUs.Count - 1];
-            }
-
-            int upperIndex = 1;
-            while (upperIndex < profile.cumulativeLengths.Count && profile.cumulativeLengths[upperIndex] < targetDistance)
-            {
-                upperIndex++;
-            }
-
-            if (upperIndex >= profile.cumulativeLengths.Count)
-            {
-                return profile.curveUs[profile.curveUs.Count - 1];
-            }
-
-            int lowerIndex = Mathf.Max(0, upperIndex - 1);
-            float lowerDistance = profile.cumulativeLengths[lowerIndex];
-            float upperDistance = profile.cumulativeLengths[upperIndex];
-            float lerp = upperDistance - lowerDistance > 1e-5f
-                ? Mathf.InverseLerp(lowerDistance, upperDistance, targetDistance)
-                : 0f;
-            return Mathf.Lerp(profile.curveUs[lowerIndex], profile.curveUs[upperIndex], lerp);
         }
 
         private static void DestroyImplicitJunctions(
@@ -2124,8 +1076,12 @@ namespace Unity.Splines.Examples
             }
         }
 
+        private static bool s_CaptureRoadRefreshDetails;
+        private static readonly List<object> s_RoadRefreshDetails = new List<object>();
+
         private static void RefreshDirtyRoads(Dictionary<LoftRoadBehaviour, HashSet<int>> dirtyRoads)
         {
+            s_RoadRefreshDetails.Clear();
             if (dirtyRoads.Count == 0)
             {
                 return;
@@ -2141,12 +1097,15 @@ namespace Unity.Splines.Examples
                         continue;
                     }
 
+                    bool refreshRequired = false;
                     foreach (int splineIndex in pair.Value)
+                        refreshRequired |= road.PrepareJunctionRoadRefresh(splineIndex);
+                    if (refreshRequired)
                     {
-                        road.MarkSplineGeometryAndDownstreamDirty(splineIndex);
+                        road.LoftAllRoads();
+                        if (s_CaptureRoadRefreshDetails)
+                            s_RoadRefreshDetails.Add(new { road = road.name, instanceId = road.GetInstanceID(), phases = road.LastRefreshTiming });
                     }
-
-                    road.LoftAllRoads();
                 }
             }
         }
@@ -2181,77 +1140,32 @@ namespace Unity.Splines.Examples
             return roadDataRoot.transform;
         }
 
-        private static float ResolveRoadWidth(LoftRoadBehaviour road, int splineIndex)
+        private static bool TryGetRoadData(LoftRoadBehaviour road, int splineIndex, out LoftRoadExtensionData data)
         {
-            if (road?.RoadExtensionDatas == null || splineIndex < 0 || splineIndex >= road.RoadExtensionDatas.Count)
-            {
-                return 5f;
-            }
-
-            LoftRoadExtensionData roadExtensionData = road.RoadExtensionDatas[splineIndex];
-            if (roadExtensionData == null)
-            {
-                return 5f;
-            }
-
-            return roadExtensionData.laneWidth.DefaultValue
-                   * Mathf.Max(1, roadExtensionData.leftLaneCount + roadExtensionData.rightLaneCount);
+            data = null;
+            return road != null && road.TryGetCookedRoadData(splineIndex, out data);
         }
 
-        private static float EstimateSplineLength(LoftRoadBehaviour road, int splineIndex, int steps)
+        private static float ResolveRoadWidth(LoftRoadBehaviour road, int splineIndex)
         {
-            Vector3 previous = road.EvaluateSplineWorldPosition(splineIndex, 0f);
+            if (!TryGetRoadData(road, splineIndex, out var roadExtensionData)) return 5f;
+
+            return roadExtensionData.CarriagewayWidth;
+        }
+
+        private static float EstimateSplineLength(Transform roadTransform, RoadSplineSampler sampler, int steps)
+        {
+            Vector3 previous = roadTransform.TransformPoint(sampler.EvaluatePosition(0f));
             float total = 0f;
             for (int stepIndex = 1; stepIndex <= steps; stepIndex++)
             {
                 float curveU = stepIndex / (float)steps;
-                Vector3 current = road.EvaluateSplineWorldPosition(splineIndex, curveU);
+                Vector3 current = roadTransform.TransformPoint(sampler.EvaluatePosition(curveU));
                 total += Vector3.Distance(previous, current);
                 previous = current;
             }
 
             return total;
-        }
-
-        private static bool TryIntersectSegmentsXZ(
-            Vector3 a0,
-            Vector3 a1,
-            Vector3 b0,
-            Vector3 b1,
-            out float tA,
-            out float tB)
-        {
-            Vector2 p = new Vector2(a0.x, a0.z);
-            Vector2 r = new Vector2(a1.x - a0.x, a1.z - a0.z);
-            Vector2 q = new Vector2(b0.x, b0.z);
-            Vector2 s = new Vector2(b1.x - b0.x, b1.z - b0.z);
-
-            float denominator = Cross(r, s);
-            if (Mathf.Abs(denominator) <= 1e-6f)
-            {
-                tA = 0f;
-                tB = 0f;
-                return false;
-            }
-
-            Vector2 qp = q - p;
-            float rawTA = Cross(qp, s) / denominator;
-            float rawTB = Cross(qp, r) / denominator;
-            if (rawTA < -CurveUEpsilon || rawTA > 1f + CurveUEpsilon || rawTB < -CurveUEpsilon || rawTB > 1f + CurveUEpsilon)
-            {
-                tA = 0f;
-                tB = 0f;
-                return false;
-            }
-
-            tA = Mathf.Clamp01(rawTA);
-            tB = Mathf.Clamp01(rawTB);
-            return true;
-        }
-
-        private static float Cross(Vector2 a, Vector2 b)
-        {
-            return a.x * b.y - a.y * b.x;
         }
 
         private static bool IsEndpointCurveU(float curveU)

@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using UnityEngine;
 using System.Collections.Generic;
 using Unity.Mathematics;
@@ -181,14 +181,21 @@ namespace Unity.Splines.Examples
             return junctionObj;
         }
         
-        public static void UpdateAllJunctions()
+        public static void UpdateAllJunctions(bool includeImplicit = true)
         {
             var junctions = Object.FindObjectsByType<JunctionData>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            UpdateJunctions(junctions, includeImplicit);
+        }
+
+        internal static int UpdateJunctions(IEnumerable<JunctionData> junctions, bool includeImplicit)
+        {
+            int refreshed = 0;
             var roadRefreshTargets = new Dictionary<LoftRoadBehaviour, HashSet<int>>();
             foreach (var junction in junctions)
             {
-                if (junction != null && !junction.IsPreview)
+                if (junction != null && !junction.IsPreview && (includeImplicit || !junction.IsImplicitAutoJunction))
                 {
+                    refreshed++;
                     junction.UpdateJunctionMesh();
                     
                     // 更新斑马线
@@ -200,65 +207,64 @@ namespace Unity.Splines.Examples
             }
 
             RefreshRoadsForJunction(roadRefreshTargets, null);
+            return refreshed;
         }
         
         // 更新路口的斑马线
-        public static void UpdateZebraCrossings(JunctionData junctionData)
+        public static void UpdateZebraCrossings(JunctionData junctionData,
+            IReadOnlyList<JunctionData.ConnectedRoad> preparedRoads = null,
+            IReadOnlyList<JunctionData.EdgePoints> preparedEdges = null,
+            IReadOnlyList<float> preparedOffsets = null, Vector3? preparedCenter = null)
         {
-            if (junctionData == null || junctionData.IsPreview)
-                return;
+            if (junctionData == null) return;
+            junctionData.CancelDeferredZebraRefresh();
+            if (junctionData.IsPreview) return;
                 
             // 查找现有的斑马线父物体
             Transform zebraCrossingsParent = junctionData.transform.Find("ZebraCrossings");
             
-            // 如果存在，则删除所有子物体
-            if (zebraCrossingsParent != null)
+            if (zebraCrossingsParent == null)
             {
-                for (int i = zebraCrossingsParent.childCount - 1; i >= 0; i--)
-                {
-                    GameObject child = zebraCrossingsParent.GetChild(i).gameObject;
-                    // 在编辑模式下使用EditorApplication.delayCall来延迟销毁
-                    if (!Application.isPlaying)
-                    {
-                        // 隐藏对象避免在销毁前看到
-                        child.SetActive(false);
-                        
-                        // 延迟销毁
-                        EditorApplication.delayCall += () => {
-                            if (child != null)
-                            {
-                                GameObject.DestroyImmediate(child);
-                            }
-                        };
-                    }
-                    else
-                    {
-                        // 在运行模式使用正常的Destroy
-                        GameObject.Destroy(child);
-                    }
-                }
+                var parent = new GameObject("ZebraCrossings");
+                parent.transform.SetParent(junctionData.transform);
+                parent.transform.localPosition = Vector3.zero;
+                zebraCrossingsParent = parent.transform;
             }
-            else
+            int connectionCount = junctionData.connectedRoads != null ? junctionData.connectedRoads.Count : 0;
+            for (int childIndex = zebraCrossingsParent.childCount - 1; childIndex >= 0; childIndex--)
             {
-                // 如果不存在，则创建新的父物体
-                GameObject newParent = new GameObject("ZebraCrossings");
-                newParent.transform.SetParent(junctionData.transform);
-                newParent.transform.localPosition = Vector3.zero;
-                zebraCrossingsParent = newParent.transform;
+                var child = zebraCrossingsParent.GetChild(childIndex);
+                const string prefix = "ZebraCrossing_";
+                if (!child.name.StartsWith(prefix, System.StringComparison.Ordinal)) continue;
+                if (int.TryParse(child.name.Substring(prefix.Length), out int slot) && slot >= 0 && slot < connectionCount) continue;
+                RetireZebraCrossing(child.gameObject);
             }
-            
+
             if (!TryGetZebraCrossingPrefab(out GameObject zebraCrossingPrefab, out Bounds prefabBounds))
             {
                 return;
             }
             
-            Vector3 junctionCenter = junctionData.GetJunctionCenter();
+            Vector3 junctionCenter = preparedCenter ?? junctionData.GetJunctionCenter();
             
             // 为每个连接的道路添加斑马线
-            for (int i = 0; i < junctionData.connectedRoads.Count; i++)
+            for (int i = 0; i < connectionCount; i++)
             {
                 var road = junctionData.connectedRoads[i];
-                var edgePoints = road.GetEdgePoints(junctionCenter);
+                var existing = zebraCrossingsParent.Find($"ZebraCrossing_{i}");
+                int preparedIndex = -1;
+                if (preparedRoads != null)
+                    for (int index = 0; index < preparedRoads.Count; index++)
+                        if (ReferenceEquals(preparedRoads[index], road)) { preparedIndex = index; break; }
+                float meshOffset = 0;
+                if (preparedRoads != null ? preparedIndex < 0
+                    : road == null || !road.HasValidSplineReference() || !road.TryGetMeshOffset(out meshOffset))
+                {
+                    if (existing != null) existing.gameObject.SetActive(false);
+                    continue;
+                }
+                if (preparedIndex >= 0) meshOffset = preparedOffsets[preparedIndex];
+                var edgePoints = preparedIndex >= 0 ? preparedEdges[preparedIndex] : road.GetEdgePoints(junctionCenter);
                 
                 // 计算道路宽度
                 float roadWidth = Vector3.Distance(edgePoints.point0, edgePoints.point1);
@@ -275,12 +281,16 @@ namespace Unity.Splines.Examples
                 Vector3 zebraCrossingPosition = road.GetConnectionPoint() + edgePoints.normal * distanceFromJunction;
                 
                 // 获取道路的网格高度偏移
-                float meshOffset = road.roadBehaviour.RoadExtensionDatas[road.splineIndex].meshOffset;
                 
                 // 创建斑马线实例
-                GameObject zebraCrossing = GameObject.Instantiate(zebraCrossingPrefab, zebraCrossingPosition, Quaternion.identity);
-                zebraCrossing.name = $"ZebraCrossing_{i}";
-                zebraCrossing.transform.SetParent(zebraCrossingsParent);
+                GameObject zebraCrossing;
+                if (existing != null) zebraCrossing = existing.gameObject;
+                else
+                {
+                    zebraCrossing = GameObject.Instantiate(zebraCrossingPrefab, zebraCrossingsParent);
+                    zebraCrossing.name = $"ZebraCrossing_{i}";
+                }
+                if (!zebraCrossing.activeSelf) zebraCrossing.SetActive(true);
                 
                 // 设置斑马线的旋转，使其与道路垂直
                 Quaternion rotation = Quaternion.LookRotation(edgePoints.normal);
@@ -298,6 +308,14 @@ namespace Unity.Splines.Examples
             }
         }
         
+        private static void RetireZebraCrossing(GameObject crossing)
+        {
+            crossing.SetActive(false);
+            crossing.name = "RetiredZebraCrossing";
+            if (Application.isPlaying) GameObject.Destroy(crossing);
+            else EditorApplication.delayCall += () => { if (crossing != null) GameObject.DestroyImmediate(crossing); };
+        }
+
         // 刷新当前路口所有连接道路的车道数据
         private static void RefreshJunctionRoadData(JunctionData junction)
         {

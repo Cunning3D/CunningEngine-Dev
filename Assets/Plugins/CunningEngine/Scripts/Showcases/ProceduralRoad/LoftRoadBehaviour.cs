@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using UnityEditor;
 using UnityEditor.Splines;
 using UnityEditor.Splines.Extension;
@@ -186,6 +186,7 @@ namespace Unity.Splines.Examples
 
         [NonSerialized]
         private uint[] m_CunningDirtyRangeStartBuffer = Array.Empty<uint>();
+        private readonly List<DirtyRange> m_ChangedUploadRanges = new List<DirtyRange>();
 
         [NonSerialized]
         private uint[] m_CunningDirtyRangeCountBuffer = Array.Empty<uint>();
@@ -439,7 +440,6 @@ namespace Unity.Splines.Examples
             public readonly List<uint> primitiveOffsets = new List<uint> { 0u };
             public readonly DomainMaterialPalette materialPalette = new DomainMaterialPalette();
             public ulong topologyFingerprint;
-            public ulong contentFingerprint;
 
             public int PrimitiveCount => primitiveMaterialIndices.Count;
             public bool HasGeometry => positions.Count > 0 && primitivePointIndices.Count > 0 && PrimitiveCount > 0;
@@ -464,7 +464,6 @@ namespace Unity.Splines.Examples
                 }
 
                 topologyFingerprint = 0UL;
-                contentFingerprint = 0UL;
             }
         }
 
@@ -498,28 +497,6 @@ namespace Unity.Splines.Examples
                 primitiveRoadIds = Array.Empty<int>();
                 primitiveSegmentIds = Array.Empty<int>();
                 renderMaterials = Array.Empty<Material>();
-            }
-        }
-
-        private sealed class SplineDomainContributionCache
-        {
-            public readonly DomainGeometryData roadMain = new DomainGeometryData();
-            public readonly DomainGeometryData sidewalkBundle = new DomainGeometryData();
-            public readonly DomainGeometryData greenbeltBundle = new DomainGeometryData();
-
-            public DomainGeometryData Get(CunningGeometryDomainMask domain)
-            {
-                switch (domain)
-                {
-                    case CunningGeometryDomainMask.RoadMain:
-                        return roadMain;
-                    case CunningGeometryDomainMask.SidewalkBundle:
-                        return sidewalkBundle;
-                    case CunningGeometryDomainMask.GreenbeltBundle:
-                        return greenbeltBundle;
-                    default:
-                        return null;
-                }
             }
         }
 
@@ -566,7 +543,6 @@ namespace Unity.Splines.Examples
             public int primitiveStart;
             public int primitiveCount;
             public ulong topologyFingerprint;
-            public ulong contentFingerprint;
 
             public void Reset()
             {
@@ -580,7 +556,6 @@ namespace Unity.Splines.Examples
                 primitiveStart = 0;
                 primitiveCount = 0;
                 topologyFingerprint = 0UL;
-                contentFingerprint = 0UL;
             }
         }
 
@@ -801,6 +776,8 @@ namespace Unity.Splines.Examples
         }
 
 #if UNITY_EDITOR
+        public static bool AutoUpdateConnectedJunctions { get; set; } = true;
+
         private static class DeferredDownstreamRefreshScheduler
         {
             private static readonly HashSet<LoftRoadBehaviour> s_PendingRoads = new HashSet<LoftRoadBehaviour>();
@@ -849,8 +826,12 @@ namespace Unity.Splines.Examples
                     return;
                 }
 
+                if (GUIUtility.hotControl != 0 || EditorApplication.isCompiling || EditorApplication.isUpdating
+                    || ContinuousSplineImplicitJunctionManager.IsApplyingChanges) return;
+
                 LoftRoadBehaviour[] pending = s_PendingRoads.ToArray();
                 s_PendingRoads.Clear();
+                var junctions = new HashSet<JunctionData>();
                 for (int index = 0; index < pending.Length; index++)
                 {
                     LoftRoadBehaviour road = pending[index];
@@ -859,8 +840,13 @@ namespace Unity.Splines.Examples
                         continue;
                     }
 
+                    if (AutoUpdateConnectedJunctions) road.CollectDeferredJunctionTargets(junctions);
                     road.FlushDeferredDownstreamRefresh();
                 }
+                foreach (var junction in junctions)
+                    if (junction != null && !junction.IsPreview && !junction.IsImplicitAutoJunction
+                        && junction.RequiresSplineEndpointRefresh())
+                        junction.UpdateJunctionMesh();
             }
         }
 #endif
@@ -868,7 +854,6 @@ namespace Unity.Splines.Examples
         List<CunningRoadStripRange> m_CunningRoadStripRanges = new List<CunningRoadStripRange>();
         List<CunningSideStripRange> m_CunningSideStripRanges = new List<CunningSideStripRange>();
         readonly List<SplineGeometryCache> m_SplineGeometryCaches = new List<SplineGeometryCache>();
-        readonly List<SplineDomainContributionCache> m_SplineDomainContributionCaches = new List<SplineDomainContributionCache>();
         readonly List<List<SegmentDomainContributionCache>> m_SegmentDomainContributionCaches = new List<List<SegmentDomainContributionCache>>();
         readonly HashSet<int> m_DirtySplineIndices = new HashSet<int>();
         readonly HashSet<int> m_DirtyDownstreamSplineIndices = new HashSet<int>();
@@ -1023,6 +1008,7 @@ namespace Unity.Splines.Examples
 
         public void OnDisable()
         {
+            m_RoadGizmoSamples.Clear();
 #if UNITY_EDITOR
             EditorSplineUtility.AfterSplineWasModified -= OnAfterSplineWasModified;
             EditorSplineUtility.UnregisterSplineDataChanged<float>(OnAfterSplineDataWasModified);
@@ -1060,14 +1046,6 @@ namespace Unity.Splines.Examples
             for (int splineIndex = 0; splineIndex < m_SplineGeometryCaches.Count; splineIndex++)
             {
                 m_SplineGeometryCaches[splineIndex]?.Clear();
-            }
-
-            for (int splineIndex = 0; splineIndex < m_SplineDomainContributionCaches.Count; splineIndex++)
-            {
-                SplineDomainContributionCache contributionCache = m_SplineDomainContributionCaches[splineIndex];
-                contributionCache?.roadMain.Clear();
-                contributionCache?.sidewalkBundle.Clear();
-                contributionCache?.greenbeltBundle.Clear();
             }
 
             for (int splineIndex = 0; splineIndex < m_SegmentDomainContributionCaches.Count; splineIndex++)
@@ -1334,6 +1312,7 @@ namespace Unity.Splines.Examples
 
         private void OnSplineContainerAdded(SplineContainer container, int index)
         {
+            if (m_ReplacingEditableSegments) return;
             if (container != m_Spline)
                 return;
 
@@ -1441,6 +1420,7 @@ namespace Unity.Splines.Examples
 
         private void OnSplineContainerRemoved(SplineContainer container, int index)
         {
+            if (m_ReplacingEditableSegments) return;
             if (container != m_Spline)
                 return;
 
@@ -1508,6 +1488,7 @@ namespace Unity.Splines.Examples
 
         private void OnSplineContainerReordered(SplineContainer container, int previousIndex, int newIndex)
         {
+            if (m_ReplacingEditableSegments) return;
             if (container != m_Spline)
                 return;
 
@@ -1520,8 +1501,9 @@ namespace Unity.Splines.Examples
         private void OnAfterSplineWasModified(Spline s)
         {
             int splineIndex = FindSplineIndex(s);
-            bool requiresSynchronousRefresh = splineIndex < 0 || m_SynchronousSplineRefreshIndices.Contains(splineIndex);
-            MarkSplineDirty(splineIndex >= 0 ? splineIndex : FindSplineIndex(s));
+            if (splineIndex < 0) return;
+            bool requiresSynchronousRefresh = m_SynchronousSplineRefreshIndices.Contains(splineIndex);
+            MarkSplineDirty(splineIndex);
 #if UNITY_EDITOR
             if (ContinuousSplineImplicitJunctionManager.IsApplyingChanges)
             {
@@ -1615,6 +1597,8 @@ namespace Unity.Splines.Examples
 
         private bool TryRefreshImmediateGeometry()
         {
+            using var semanticReads = ReadSemanticsForRefresh();
+            long started = RoadRuntimePerformance.Start();
             try
             {
                 if (m_RoadDatas == null || LoftSplines == null)
@@ -1622,13 +1606,17 @@ namespace Unity.Splines.Examples
                     return false;
                 }
 
+                long buildStarted = RoadRuntimePerformance.Start();
                 bool geometryChanged = RebuildDirtySplineGeometryCachesIfNeeded();
+                RoadRuntimePerformance.RecordBuild(buildStarted);
                 if (!geometryChanged)
                 {
                     return false;
                 }
 
+                long uploadStarted = RoadRuntimePerformance.Start();
                 RefreshCunningDomainObjects(m_LastChangedDomainMask);
+                RoadRuntimePerformance.RecordUpload(uploadStarted);
                 return true;
             }
             catch (System.Exception e)
@@ -1636,10 +1624,24 @@ namespace Unity.Splines.Examples
                 Debug.LogError($"Error refreshing immediate Cunning road geometry: {e.Message}\n{e.StackTrace}");
                 return false;
             }
+            finally { RoadRuntimePerformance.RecordImmediate(started); }
+        }
+
+        private void CollectDeferredJunctionTargets(HashSet<JunctionData> targets)
+        {
+            BuildDownstreamRefreshSplineIndices();
+            foreach (var junction in connectedJunctions)
+            {
+                if (junction == null || junction.IsPreview || junction.IsImplicitAutoJunction) continue;
+                foreach (int index in m_DownstreamRefreshSplineIndices)
+                    if (JunctionUsesSpline(junction, index)) { targets.Add(junction); break; }
+            }
         }
 
         private void FlushDeferredDownstreamRefresh()
         {
+            using var semanticReads = ReadSemanticsForRefresh();
+            long started = RoadRuntimePerformance.Start();
             try
             {
                 BuildDownstreamRefreshSplineIndices();
@@ -1657,6 +1659,8 @@ namespace Unity.Splines.Examples
             }
             finally
             {
+                RoadRuntimePerformance.RecordDownstream(started);
+                ClearDirtyJunctionState();
                 m_DirtyDownstreamSplineIndices.Clear();
                 m_DownstreamRefreshSplineIndices.Clear();
             }
@@ -1899,11 +1903,6 @@ namespace Unity.Splines.Examples
                 m_SplineGeometryCaches.Add(new SplineGeometryCache());
             }
 
-            while (m_SplineDomainContributionCaches.Count < splineCount)
-            {
-                m_SplineDomainContributionCaches.Add(new SplineDomainContributionCache());
-            }
-
             while (m_SegmentDomainContributionCaches.Count < splineCount)
             {
                 m_SegmentDomainContributionCaches.Add(new List<SegmentDomainContributionCache>());
@@ -1912,7 +1911,6 @@ namespace Unity.Splines.Examples
             if (m_SplineGeometryCaches.Count > splineCount)
             {
                 m_SplineGeometryCaches.RemoveRange(splineCount, m_SplineGeometryCaches.Count - splineCount);
-                m_SplineDomainContributionCaches.RemoveRange(splineCount, m_SplineDomainContributionCaches.Count - splineCount);
                 m_SegmentDomainContributionCaches.RemoveRange(splineCount, m_SegmentDomainContributionCaches.Count - splineCount);
                 m_ForceFullSplineRebuild = true;
                 m_HasBuiltSplineGeometryCaches = false;
@@ -2007,14 +2005,7 @@ namespace Unity.Splines.Examples
                 DirtyRange range = dirtyRanges[rangeIndex];
                 int start = Mathf.Max(0, range.start);
                 int end = Mathf.Min(source.Count, range.start + range.count);
-                for (int index = start; index < end; index++)
-                {
-                    int packedIndex = index * 3;
-                    Vector3 value = source[index];
-                    destination[packedIndex] = value.x;
-                    destination[packedIndex + 1] = value.y;
-                    destination[packedIndex + 2] = value.z;
-                }
+                CunningUnityCoordinates.PackCunningVector3Range(source, start, end - start, destination, start);
             }
         }
 
@@ -2068,14 +2059,7 @@ namespace Unity.Splines.Examples
                 return;
             }
 
-            for (int index = 0; index < source.Count; index++)
-            {
-                int packedIndex = index * 3;
-                Vector3 value = source[index];
-                destination[packedIndex] = value.x;
-                destination[packedIndex + 1] = value.y;
-                destination[packedIndex + 2] = value.z;
-            }
+            CunningUnityCoordinates.PackCunningVector3Range(source, 0, source.Count, destination, 0);
         }
 
         private static void CopyVector2ListToExactArray(List<Vector2> source, ref float[] destination)
@@ -2105,10 +2089,7 @@ namespace Unity.Splines.Examples
                 return;
             }
 
-            for (int index = 0; index < source.Count; index++)
-            {
-                destination[index] = source[index];
-            }
+            source.CopyTo(destination);
         }
 
         private static void CopyUIntListToExactArray(List<uint> source, ref uint[] destination)
@@ -2120,10 +2101,7 @@ namespace Unity.Splines.Examples
                 return;
             }
 
-            for (int index = 0; index < source.Count; index++)
-            {
-                destination[index] = source[index];
-            }
+            source.CopyTo(destination);
         }
 
         private static void CopyMaterialListToArray(List<Material> source, ref Material[] destination)
@@ -2135,10 +2113,7 @@ namespace Unity.Splines.Examples
                 return;
             }
 
-            for (int index = 0; index < source.Count; index++)
-            {
-                destination[index] = source[index];
-            }
+            source.CopyTo(destination);
         }
 
         private static void EnsureExactArrayLength<T>(ref T[] buffer, int requiredLength)
@@ -2179,23 +2154,14 @@ namespace Unity.Splines.Examples
             return GetDomainAssemblyCache(domain, m_RoadMainAssemblyCache, m_SidewalkBundleAssemblyCache, m_GreenbeltAssemblyCache);
         }
 
-        private DomainGeometryData GetSplineDomainContribution(int splineIndex, CunningGeometryDomainMask domain)
-        {
-            if (splineIndex < 0 || splineIndex >= m_SplineDomainContributionCaches.Count)
-            {
-                return null;
-            }
-
-            return m_SplineDomainContributionCaches[splineIndex]?.Get(domain);
-        }
-
-        private static void FinalizeDomainGeometryFingerprints(DomainGeometryData domainData)
+        private static void FinalizeDomainTopologyFingerprint(DomainGeometryData domainData)
         {
             if (domainData == null)
             {
                 return;
             }
 
+            long fingerprintStarted = RoadRuntimePerformance.Start();
             ulong topologyHash = HashInit();
             topologyHash = HashAdd(topologyHash, domainData.positions.Count);
             topologyHash = HashAdd(topologyHash, domainData.primitivePointIndices.Count);
@@ -2226,41 +2192,8 @@ namespace Unity.Splines.Examples
                 topologyHash = HashAdd(topologyHash, domainData.primitiveSegmentIds[index]);
             }
 
-            ulong contentHash = topologyHash;
-            for (int index = 0; index < domainData.positions.Count; index++)
-            {
-                contentHash = HashAdd(contentHash, domainData.positions[index]);
-            }
-
-            for (int index = 0; index < domainData.vertexNormals.Count; index++)
-            {
-                contentHash = HashAdd(contentHash, domainData.vertexNormals[index]);
-            }
-
-            for (int index = 0; index < domainData.vertexUv.Count; index++)
-            {
-                Vector2 uv = domainData.vertexUv[index];
-                contentHash = HashAdd(contentHash, uv.x);
-                contentHash = HashAdd(contentHash, uv.y);
-            }
-
-            for (int index = 0; index < domainData.primitiveMaterialIndices.Count; index++)
-            {
-                contentHash = HashAdd(contentHash, domainData.primitiveMaterialIndices[index]);
-            }
-
-            for (int index = 0; index < domainData.primitiveAreaIndices.Count; index++)
-            {
-                contentHash = HashAdd(contentHash, domainData.primitiveAreaIndices[index]);
-            }
-
-            for (int index = 0; index < domainData.materialPalette.materials.Count; index++)
-            {
-                contentHash = HashAdd(contentHash, domainData.materialPalette.materials[index]);
-            }
-
             domainData.topologyFingerprint = topologyHash;
-            domainData.contentFingerprint = contentHash;
+            RoadRuntimePerformance.RecordContributionFingerprint(fingerprintStarted);
         }
 
         private static ulong HashInit()
@@ -2332,13 +2265,14 @@ namespace Unity.Splines.Examples
             return hash;
         }
 
-        private ulong ComputeSplineInputFingerprint(int splineIndex)
+        internal ulong ComputeSplineInputFingerprint(int splineIndex)
         {
             ulong hash = HashInit();
             hash = HashAdd(hash, splineIndex);
             hash = HashAdd(hash, SegmentUnitLength);
             hash = HashAdd(hash, m_TextureScale);
             hash = HashAdd(hash, PrimitiveRoadId);
+            hash = HashAdd(hash, GetPrimaryRoadMaterial());
 
             var roadData = GetRoadDataOrNull(splineIndex);
             if (roadData != null)
@@ -2381,6 +2315,19 @@ namespace Unity.Splines.Examples
                 hash = HashAdd(hash, roadData.curbMaterial);
                 hash = HashAdd(hash, roadData.roadEdgeMaterial);
                 hash = HashAdd(hash, roadData.customRoadInfo != null ? roadData.customRoadInfo.GetInstanceID() : 0);
+                if (roadData.division != null)
+                {
+                    hash = HashAdd(hash, roadData.division.enabled);
+                    hash = HashAdd(hash, (int)roadData.division.divider);
+                    hash = HashAdd(hash, roadData.division.islandWidthRatio);
+                    hash = HashAdd(hash, roadData.division.sideClearanceRatio);
+                    hash = HashAdd(hash, roadData.division.islandSetback);
+                    hash = HashAdd(hash, roadData.division.sourceStart);
+                    hash = HashAdd(hash, roadData.division.sourceEnd);
+                    hash = HashAdd(hash, roadData.division.islandMaterial);
+                    hash = HashAdd(hash, roadData.division.curbMaterial);
+                    hash = HashAdd(hash, roadData.division.markingMaterial);
+                }
                 hash = HashAdd(hash, roadData.inCurve);
                 hash = HashAdd(hash, roadData.outCurve);
             }
@@ -2397,6 +2344,7 @@ namespace Unity.Splines.Examples
             }
 
             hash = HashAdd(hash, spline.Count);
+            hash = HashAdd(hash, spline.Closed);
             for (int knotIndex = 0; knotIndex < spline.Count; knotIndex++)
             {
                 BezierKnot knot = spline[knotIndex];
@@ -2478,6 +2426,20 @@ namespace Unity.Splines.Examples
             }
 
             m_DirtyDownstreamSplineIndices.Add(splineIndex);
+        }
+
+        internal bool PrepareJunctionRoadRefresh(int splineIndex)
+        {
+            if (!m_ForceFullSplineRebuild && m_HasBuiltSplineGeometryCaches
+                && splineIndex >= 0 && splineIndex < m_SplineGeometryCaches.Count
+                && !m_DirtySplineIndices.Contains(splineIndex))
+            {
+                var cache = m_SplineGeometryCaches[splineIndex];
+                if (cache.isBuilt && cache.inputFingerprint == ComputeSplineInputFingerprint(splineIndex))
+                    return m_DirtyDownstreamSplineIndices.Contains(splineIndex);
+            }
+            MarkSplineGeometryAndDownstreamDirty(splineIndex);
+            return true;
         }
 
         internal void MarkSplineGeometryAndDownstreamDirty(int splineIndex)
@@ -2715,126 +2677,6 @@ namespace Unity.Splines.Examples
             cache.contributesSidewalk = cache.sideStripRanges.Count > 0;
         }
 
-        private void RebuildSplineDomainContributions(int splineIndex, SplineGeometryCache cache, LoftRoadExtensionData roadData)
-        {
-            if (splineIndex < 0 || splineIndex >= m_SplineDomainContributionCaches.Count)
-            {
-                return;
-            }
-
-            SplineDomainContributionCache contributionCache = m_SplineDomainContributionCaches[splineIndex];
-            contributionCache.roadMain.Clear();
-            contributionCache.sidewalkBundle.Clear();
-            contributionCache.greenbeltBundle.Clear();
-
-            if (cache == null || !cache.isBuilt || roadData == null)
-            {
-                return;
-            }
-
-            BuildRoadDomainContribution(cache, greenbeltOnly: false, contributionCache.roadMain);
-            BuildSidewalkDomainContribution(cache, contributionCache.sidewalkBundle);
-            BuildRoadDomainContribution(cache, greenbeltOnly: true, contributionCache.greenbeltBundle);
-        }
-
-        private void BuildRoadDomainContribution(SplineGeometryCache cache, bool greenbeltOnly, DomainGeometryData domainData)
-        {
-            domainData?.Clear();
-            if (cache == null || domainData == null || !cache.isBuilt || cache.roadPositions.Count == 0 || cache.roadStripRanges.Count == 0)
-            {
-                return;
-            }
-
-            for (int stripIndex = 0; stripIndex < cache.roadStripRanges.Count; stripIndex++)
-            {
-                CunningRoadStripRange strip = cache.roadStripRanges[stripIndex];
-                LoftRoadExtensionData roadData = GetRoadDataOrNull(strip.splineIndex);
-                bool isGreenbeltStrip = roadData != null && roadData.roadTypeEnum == RoadType.GreenBelt_Define;
-                if (isGreenbeltStrip != greenbeltOnly)
-                {
-                    continue;
-                }
-
-                Material material = greenbeltOnly
-                    ? (roadData != null ? roadData.greenBeltMaterial : strip.material)
-                    : strip.material;
-                AppendStripRangeAsQuads(
-                    domainData,
-                    cache.roadPositions,
-                    cache.roadNormals,
-                    cache.roadTextures,
-                    strip.vertexStart,
-                    strip.vertexCount,
-                    ringSize: 2,
-                    material,
-                    greenbeltOnly ? CunningAreaType.Greenbelt : CunningAreaType.RoadSurface,
-                    new[] { 0, 1 },
-                    PrimitiveRoadId,
-                    strip.segmentId);
-            }
-
-            FinalizeDomainGeometryFingerprints(domainData);
-        }
-
-        private void BuildSidewalkDomainContribution(SplineGeometryCache cache, DomainGeometryData domainData)
-        {
-            domainData?.Clear();
-            if (cache == null || domainData == null || !cache.isBuilt || cache.sideStripRanges.Count == 0)
-            {
-                return;
-            }
-
-            List<BulkExtrudeStripDescriptor> bulkExtrudeStrips = null;
-            for (int stripIndex = 0; stripIndex < cache.sideStripRanges.Count; stripIndex++)
-            {
-                CunningSideStripRange strip = cache.sideStripRanges[stripIndex];
-                GetSideStripSourceLists(
-                    cache,
-                    strip.source,
-                    out var positions,
-                    out var normals,
-                    out var textures);
-
-                if (positions == null || positions.Count == 0)
-                {
-                    continue;
-                }
-
-                if (strip.areaType == CunningAreaType.Curb
-                    || strip.areaType == CunningAreaType.RoadEdge
-                    || strip.areaType == CunningAreaType.RoadEdgeOuter)
-                {
-                    if (TryCreateBulkExtrudeStripDescriptor(positions, textures, strip, stripIndex, out BulkExtrudeStripDescriptor descriptor))
-                    {
-                        bulkExtrudeStrips ??= new List<BulkExtrudeStripDescriptor>();
-                        bulkExtrudeStrips.Add(descriptor);
-                    }
-                    continue;
-                }
-
-                AppendStripRangeAsQuads(
-                    domainData,
-                    positions,
-                    normals,
-                    textures,
-                    strip.vertexStart,
-                    strip.vertexCount,
-                    strip.ringSize,
-                    strip.material,
-                    strip.areaType,
-                    GetBandPairsForSideStrip(strip),
-                    PrimitiveRoadId,
-                    strip.segmentId);
-            }
-
-            if (bulkExtrudeStrips != null && bulkExtrudeStrips.Count > 0)
-            {
-                AppendBulkExtrudedSideStrips(domainData, bulkExtrudeStrips);
-            }
-
-            FinalizeDomainGeometryFingerprints(domainData);
-        }
-
         private void RebuildSegmentDomainContributions(int splineIndex, SplineGeometryCache cache, LoftRoadExtensionData roadData)
         {
             if (splineIndex < 0 || splineIndex >= m_SegmentDomainContributionCaches.Count)
@@ -2846,6 +2688,7 @@ namespace Unity.Splines.Examples
             List<SegmentDomainContributionCache> segmentCaches = m_SegmentDomainContributionCaches[splineIndex];
             IReadOnlyList<LogicalSegmentDef> logicalSegments = GetLogicalSegments(splineIndex);
             int segmentCount = logicalSegments != null ? logicalSegments.Count : 0;
+            m_ContributionTargets.Clear();
             for (int segmentIndex = 0; segmentIndex < segmentCount; segmentIndex++)
             {
                 LogicalSegmentDef logicalSegment = logicalSegments[segmentIndex];
@@ -2853,16 +2696,10 @@ namespace Unity.Splines.Examples
                 segmentCache.Clear();
                 segmentCache.key = new SegmentSlotKey(splineIndex, logicalSegment.localSegmentIndex);
                 segmentCache.segmentId = logicalSegment.segmentId;
-
-                if (cache == null || !cache.isBuilt || roadData == null)
-                {
-                    continue;
-                }
-
-                BuildRoadDomainContributionForSegment(cache, logicalSegment.localSegmentIndex, greenbeltOnly: false, segmentCache.roadMain);
-                BuildSidewalkDomainContributionForSegment(cache, logicalSegment.localSegmentIndex, segmentCache.sidewalkBundle);
-                BuildRoadDomainContributionForSegment(cache, logicalSegment.localSegmentIndex, greenbeltOnly: true, segmentCache.greenbeltBundle);
+                m_ContributionTargets.Add(logicalSegment.localSegmentIndex, segmentCache);
             }
+            if (cache == null || !cache.isBuilt || roadData == null) return;
+            RouteStripContributions(cache, segmentCaches, segmentCount);
         }
 
         private void BuildRoadDomainContributionForSegment(
@@ -2910,7 +2747,7 @@ namespace Unity.Splines.Examples
                     strip.segmentId);
             }
 
-            FinalizeDomainGeometryFingerprints(domainData);
+            FinalizeDomainTopologyFingerprint(domainData);
         }
 
         private void BuildSidewalkDomainContributionForSegment(
@@ -2924,7 +2761,6 @@ namespace Unity.Splines.Examples
                 return;
             }
 
-            List<BulkExtrudeStripDescriptor> bulkExtrudeStrips = null;
             for (int stripIndex = 0; stripIndex < cache.sideStripRanges.Count; stripIndex++)
             {
                 CunningSideStripRange strip = cache.sideStripRanges[stripIndex];
@@ -2945,18 +2781,6 @@ namespace Unity.Splines.Examples
                     continue;
                 }
 
-                if (strip.areaType == CunningAreaType.Curb
-                    || strip.areaType == CunningAreaType.RoadEdge
-                    || strip.areaType == CunningAreaType.RoadEdgeOuter)
-                {
-                    if (TryCreateBulkExtrudeStripDescriptor(positions, textures, strip, stripIndex, out BulkExtrudeStripDescriptor descriptor))
-                    {
-                        bulkExtrudeStrips ??= new List<BulkExtrudeStripDescriptor>();
-                        bulkExtrudeStrips.Add(descriptor);
-                    }
-                    continue;
-                }
-
                 AppendStripRangeAsQuads(
                     domainData,
                     positions,
@@ -2972,12 +2796,7 @@ namespace Unity.Splines.Examples
                     strip.segmentId);
             }
 
-            if (bulkExtrudeStrips != null && bulkExtrudeStrips.Count > 0)
-            {
-                AppendBulkExtrudedSideStrips(domainData, bulkExtrudeStrips);
-            }
-
-            FinalizeDomainGeometryFingerprints(domainData);
+            FinalizeDomainTopologyFingerprint(domainData);
         }
 
         private bool RebuildDirtySplineGeometryCachesIfNeeded()
@@ -3044,7 +2863,6 @@ namespace Unity.Splines.Examples
 
             if (splineIndex >= LoftSplines.Count || splineIndex >= m_RoadDatas.Count)
             {
-                RebuildSplineDomainContributions(splineIndex, cache, null);
                 RebuildSegmentDomainContributions(splineIndex, cache, null);
                 cache.isBuilt = true;
                 return previousDomainMask;
@@ -3054,20 +2872,21 @@ namespace Unity.Splines.Examples
             LoftRoadExtensionData roadData = m_RoadDatas[splineIndex];
             if (spline == null || roadData == null)
             {
-                RebuildSplineDomainContributions(splineIndex, cache, roadData);
                 RebuildSegmentDomainContributions(splineIndex, cache, roadData);
                 cache.isBuilt = true;
                 return previousDomainMask;
             }
 
+            long buildStarted = RoadRuntimePerformance.Start();
             RunSplineBuildIntoCache(
                 cache,
                 () => BuildSplineGeometryFromLogicalSegments(spline, splineIndex, roadData));
-
+            RoadRuntimePerformance.RecordRoadProfiles(buildStarted);
+            buildStarted = RoadRuntimePerformance.Start();
             cache.isBuilt = true;
             RefreshSplineCacheDomainContributions(cache, roadData);
-            RebuildSplineDomainContributions(splineIndex, cache, roadData);
             RebuildSegmentDomainContributions(splineIndex, cache, roadData);
+            RoadRuntimePerformance.RecordRoadContributions(buildStarted);
             return previousDomainMask | GetSplineCacheDomainMask(cache);
         }
 
@@ -3510,6 +3329,7 @@ namespace Unity.Splines.Examples
                 return null;
             }
 
+            long assemblyStarted = RoadRuntimePerformance.Start();
             List<SegmentDomainContributionCache> orderedContributions = CollectOrderedSegmentDomainContributions(domain);
             assembly.ClearDirtyRanges();
 
@@ -3557,6 +3377,7 @@ namespace Unity.Splines.Examples
             }
 
             assembly.isBuilt = true;
+            RoadRuntimePerformance.RecordDomainAssembly(assemblyStarted);
             return assembly;
         }
 
@@ -3669,7 +3490,6 @@ namespace Unity.Splines.Examples
                     contributionCache?.Get(domain));
             }
 
-            FinalizeDomainGeometryFingerprints(assembly.assembled);
             RepackDomainGeometryData(assembly.assembled, assembly.packed);
             assembly.needsFullUpload = true;
             assembly.hasContentChanges = assembly.assembled.HasGeometry;
@@ -3693,7 +3513,6 @@ namespace Unity.Splines.Examples
                 if (contribution != null)
                 {
                     slot.topologyFingerprint = contribution.topologyFingerprint;
-                    slot.contentFingerprint = contribution.contentFingerprint;
                 }
 
                 return;
@@ -3719,13 +3538,11 @@ namespace Unity.Splines.Examples
                 assembled.primitiveOffsets.Add((uint)(primitivePointBase + contribution.primitiveOffsets[offsetIndex]));
             }
 
+            BeginAssemblyMaterialRemap(contribution.materialPalette);
             for (int primitiveIndex = 0; primitiveIndex < contribution.PrimitiveCount; primitiveIndex++)
             {
                 int localMaterialSlot = contribution.primitiveMaterialIndices[primitiveIndex];
-                Material material = localMaterialSlot >= 0 && localMaterialSlot < contribution.materialPalette.materials.Count
-                    ? contribution.materialPalette.materials[localMaterialSlot]
-                    : null;
-                assembled.primitiveMaterialIndices.Add(assembled.materialPalette.GetSlot(material));
+                assembled.primitiveMaterialIndices.Add(ResolveAssemblyMaterial(contribution.materialPalette, assembled.materialPalette, localMaterialSlot));
                 assembled.primitiveAreaIndices.Add(contribution.primitiveAreaIndices[primitiveIndex]);
                 assembled.primitiveRoadIds.Add(contribution.primitiveRoadIds[primitiveIndex]);
                 assembled.primitiveSegmentIds.Add(contribution.primitiveSegmentIds[primitiveIndex]);
@@ -3739,7 +3556,6 @@ namespace Unity.Splines.Examples
             slot.primitiveStart = primitiveStart;
             slot.primitiveCount = contribution.PrimitiveCount;
             slot.topologyFingerprint = contribution.topologyFingerprint;
-            slot.contentFingerprint = contribution.contentFingerprint;
         }
 
         private void PatchDomainAssemblyContent(
@@ -3770,7 +3586,6 @@ namespace Unity.Splines.Examples
                     if (contribution != null)
                     {
                         slot.topologyFingerprint = contribution.topologyFingerprint;
-                        slot.contentFingerprint = contribution.contentFingerprint;
                     }
 
                     continue;
@@ -3782,47 +3597,57 @@ namespace Unity.Splines.Examples
                     return;
                 }
 
-                if (slot.contentFingerprint == contribution.contentFingerprint)
+                long phaseStarted = RoadRuntimePerformance.Start();
+                bool contentMatches = ContributionContentMatches(assembled, slot, contribution);
+                RoadRuntimePerformance.RecordAssemblyCompare(phaseStarted);
+                if (contentMatches)
                 {
                     continue;
                 }
 
+                phaseStarted = RoadRuntimePerformance.Start();
                 ReplaceVector3Range(assembled.positions, slot.pointStart, contribution.positions);
                 ReplaceVector3Range(assembled.vertexNormals, slot.vertexStart, contribution.vertexNormals);
                 ReplaceVector2Range(assembled.vertexUv, slot.vertexStart, contribution.vertexUv);
 
+                RoadRuntimePerformance.RecordAssemblyCopy(phaseStarted);
+                phaseStarted = RoadRuntimePerformance.Start();
                 bool renderMaterialsChanged = false;
+                bool primitiveAttributesChanged = false;
+                BeginAssemblyMaterialRemap(contribution.materialPalette);
                 for (int primitiveIndex = 0; primitiveIndex < contribution.PrimitiveCount; primitiveIndex++)
                 {
                     int localMaterialSlot = contribution.primitiveMaterialIndices[primitiveIndex];
-                    Material material = localMaterialSlot >= 0 && localMaterialSlot < contribution.materialPalette.materials.Count
-                        ? contribution.materialPalette.materials[localMaterialSlot]
-                        : null;
                     int previousMaterialCount = assembled.materialPalette.materials.Count;
-                    int assembledMaterialSlot = assembled.materialPalette.GetSlot(material);
+                    int assembledMaterialSlot = ResolveAssemblyMaterial(contribution.materialPalette, assembled.materialPalette, localMaterialSlot);
                     if (assembled.materialPalette.materials.Count != previousMaterialCount)
                     {
                         renderMaterialsChanged = true;
                     }
 
+                    int targetPrimitive = slot.primitiveStart + primitiveIndex;
+                    primitiveAttributesChanged |= assembled.primitiveMaterialIndices[targetPrimitive] != assembledMaterialSlot
+                        || assembled.primitiveAreaIndices[targetPrimitive] != contribution.primitiveAreaIndices[primitiveIndex]
+                        || assembled.primitiveRoadIds[targetPrimitive] != contribution.primitiveRoadIds[primitiveIndex]
+                        || assembled.primitiveSegmentIds[targetPrimitive] != contribution.primitiveSegmentIds[primitiveIndex];
                     assembled.primitiveMaterialIndices[slot.primitiveStart + primitiveIndex] = assembledMaterialSlot;
                     assembled.primitiveAreaIndices[slot.primitiveStart + primitiveIndex] = contribution.primitiveAreaIndices[primitiveIndex];
                     assembled.primitiveRoadIds[slot.primitiveStart + primitiveIndex] = contribution.primitiveRoadIds[primitiveIndex];
                     assembled.primitiveSegmentIds[slot.primitiveStart + primitiveIndex] = contribution.primitiveSegmentIds[primitiveIndex];
                 }
 
+                RoadRuntimePerformance.RecordAssemblyPrimitives(phaseStarted);
                 AddDirtyRange(assembly.pointDirtyRanges, slot.pointStart, slot.pointCount);
                 AddDirtyRange(assembly.vertexDirtyRanges, slot.vertexStart, slot.vertexCount);
-                AddDirtyRange(assembly.primitiveDirtyRanges, slot.primitiveStart, slot.primitiveCount);
+                if (primitiveAttributesChanged) AddDirtyRange(assembly.primitiveDirtyRanges, slot.primitiveStart, slot.primitiveCount);
                 assembly.hasContentChanges = true;
                 assembly.renderMaterialsChanged |= renderMaterialsChanged;
-                slot.contentFingerprint = contribution.contentFingerprint;
                 slot.topologyFingerprint = contribution.topologyFingerprint;
             }
 
-            FinalizeDomainGeometryFingerprints(assembled);
             if (assembly.hasContentChanges)
             {
+                long packStarted = RoadRuntimePerformance.Start();
                 RepackVector3DirtyRanges(assembled.positions, assembly.packed.positions, assembly.pointDirtyRanges);
                 RepackVector3DirtyRanges(assembled.vertexNormals, assembly.packed.vertexNormals, assembly.vertexDirtyRanges);
                 RepackVector2DirtyRanges(assembled.vertexUv, assembly.packed.vertexUv, assembly.vertexDirtyRanges);
@@ -3830,6 +3655,7 @@ namespace Unity.Splines.Examples
                 RepackIntDirtyRanges(assembled.primitiveAreaIndices, assembly.packed.primitiveAreaIndices, assembly.primitiveDirtyRanges);
                 RepackIntDirtyRanges(assembled.primitiveRoadIds, assembly.packed.primitiveRoadIds, assembly.primitiveDirtyRanges);
                 RepackIntDirtyRanges(assembled.primitiveSegmentIds, assembly.packed.primitiveSegmentIds, assembly.primitiveDirtyRanges);
+                RoadRuntimePerformance.RecordAssemblyPack(packStarted);
             }
 
             if (assembly.renderMaterialsChanged
@@ -4017,14 +3843,6 @@ namespace Unity.Splines.Examples
 
                     if (positions == null || positions.Count == 0)
                     {
-                        continue;
-                    }
-
-                    if (strip.areaType == CunningAreaType.Curb
-                        || strip.areaType == CunningAreaType.RoadEdge
-                        || strip.areaType == CunningAreaType.RoadEdgeOuter)
-                    {
-                        AppendPolyExtrudedSideStrip(domainData, positions, strip);
                         continue;
                     }
 
@@ -4268,16 +4086,8 @@ namespace Unity.Splines.Examples
                     return;
                 }
 
-                uint[] primitiveIndices = new uint[baseGeometry.PrimitiveCount];
-                for (int primitiveIndex = 0; primitiveIndex < primitiveIndices.Length; primitiveIndex++)
-                {
-                    primitiveIndices[primitiveIndex] = (uint)primitiveIndex;
-                }
-
-                extrudedHandle = NativeMethods.cunning_op_poly_extrude_prims(
+                extrudedHandle = NativeMethods.cunning_op_poly_extrude(
                     baseHandle,
-                    primitiveIndices,
-                    (uint)primitiveIndices.Length,
                     descriptors[0].extrudeDistance,
                     descriptors[0].extrudeInset);
                 if (extrudedHandle == 0)
@@ -4689,6 +4499,7 @@ namespace Unity.Splines.Examples
                 uint addedPrimitives = NativeMethods.cunning_geo_add_polys_bulk_nosync(
                     handle,
                     m_CunningPolyPointIdBuffer,
+                    (uint)domainData.primitivePointIndices.Count,
                     m_CunningPolyOffsetBuffer,
                     (uint)domainData.PrimitiveCount);
                 if (addedPrimitives != domainData.PrimitiveCount)
@@ -5525,9 +5336,9 @@ namespace Unity.Splines.Examples
             int segmentId)
         {
             AppendVertex(domainData, basePointOffset, sourceStart, sourceNormals, sourceTextures, point0);
-            AppendVertex(domainData, basePointOffset, sourceStart, sourceNormals, sourceTextures, point1);
-            AppendVertex(domainData, basePointOffset, sourceStart, sourceNormals, sourceTextures, point2);
             AppendVertex(domainData, basePointOffset, sourceStart, sourceNormals, sourceTextures, point3);
+            AppendVertex(domainData, basePointOffset, sourceStart, sourceNormals, sourceTextures, point2);
+            AppendVertex(domainData, basePointOffset, sourceStart, sourceNormals, sourceTextures, point1);
             domainData.primitiveOffsets.Add((uint)domainData.primitivePointIndices.Count);
             domainData.primitiveMaterialIndices.Add(materialSlot);
             domainData.primitiveAreaIndices.Add((int)areaType);
@@ -5563,7 +5374,9 @@ namespace Unity.Splines.Examples
             }
 
             Material[] renderMaterials = packed.renderMaterials ?? Array.Empty<Material>();
+            long topologyStarted = RoadRuntimePerformance.Start();
             bool topologyMatches = HasMatchingDomainTopology(geometryHandle.UploadSnapshot, packed);
+            RoadRuntimePerformance.RecordUploadTopologyCheck(topologyStarted);
             bool uploaded = false;
             bool geometryChanged = true;
             bool snapshotUpdatedInPlace = false;
@@ -5588,6 +5401,9 @@ namespace Unity.Splines.Examples
                 }
             }
 
+#if UNITY_EDITOR
+            RoadRuntimePerformance.RecordUploadPath(uploaded);
+#endif
             if (!uploaded)
             {
                 if (NativeMethods.cunning_geo_clear(handle) == 0)
@@ -5644,6 +5460,7 @@ namespace Unity.Splines.Examples
             uint addedPrimitives = NativeMethods.cunning_geo_add_polys_bulk_nosync(
                 handle,
                 m_CunningPolyPointIdBuffer,
+                (uint)packed.primitivePointIndices.Length,
                 m_CunningPolyOffsetBuffer,
                 (uint)packed.PrimitiveCount);
             if (addedPrimitives != packed.PrimitiveCount)
@@ -5842,6 +5659,7 @@ namespace Unity.Splines.Examples
 
             if (!TryApplyPackedFloatDirtyRanges(
                     packed.positions,
+                    snapshot.positions,
                     assembly.pointDirtyRanges,
                     3,
                     ref m_CunningFlatPositionsBuffer,
@@ -5853,6 +5671,7 @@ namespace Unity.Splines.Examples
 
             if (!TryApplyPackedFloatDirtyRanges(
                     packed.vertexNormals,
+                    snapshot.vertexNormals,
                     assembly.vertexDirtyRanges,
                     3,
                     ref m_CunningFlatNormalsBuffer,
@@ -5864,6 +5683,7 @@ namespace Unity.Splines.Examples
 
             if (!TryApplyPackedFloatDirtyRanges(
                     packed.vertexUv,
+                    snapshot.vertexUv,
                     assembly.vertexDirtyRanges,
                     2,
                     ref m_CunningFlatUvBuffer,
@@ -5893,9 +5713,16 @@ namespace Unity.Splines.Examples
                 return false;
             }
 
-            if (anyChange && NativeMethods.cunning_geo_sync_cache(handle) == 0)
+            if (anyChange)
             {
-                return false;
+#if UNITY_EDITOR
+                long syncStarted = RoadRuntimePerformance.Start();
+#endif
+                bool synced = NativeMethods.cunning_geo_sync_cache(handle) != 0;
+#if UNITY_EDITOR
+                RoadRuntimePerformance.RecordSync(syncStarted);
+#endif
+                if (!synced) return false;
             }
 
             if (assembly.pointDirtyRanges.Count > 0)
@@ -5959,7 +5786,9 @@ namespace Unity.Splines.Examples
                 return;
             }
 
+            long nativeStarted = RoadRuntimePerformance.Start();
             geometryHandle.RebuildGeometryFromRoad();
+            RoadRuntimePerformance.RecordNative(nativeStarted);
             bool hasGeometry = geometryHandle.GeometryHandle != 0;
             if (cunningMesh.gameObject.activeSelf != hasGeometry)
             {
@@ -5984,7 +5813,9 @@ namespace Unity.Splines.Examples
 
             cunningMesh.solidMaterialOverride = geometryHandle.PrimaryMaterial;
             cunningMesh.solidMaterialOverrides = geometryHandle.RenderMaterials;
+            long renderStarted = RoadRuntimePerformance.Start();
             cunningMesh.LoadFromHandle(geometryHandle.GeometryHandle);
+            RoadRuntimePerformance.RecordRender(renderStarted);
         }
 
         private static void EnsureBufferCapacity<T>(ref T[] buffer, int requiredLength)
@@ -6008,14 +5839,7 @@ namespace Unity.Splines.Examples
         {
             int requiredLength = values.Count * 3;
             EnsureBufferCapacity(ref buffer, requiredLength);
-            for (int index = 0; index < values.Count; index++)
-            {
-                int flatIndex = index * 3;
-                Vector3 value = values[index];
-                buffer[flatIndex] = value.x;
-                buffer[flatIndex + 1] = value.y;
-                buffer[flatIndex + 2] = value.z;
-            }
+            CunningUnityCoordinates.PackCunningVector3Range(values, 0, values.Count, buffer, 0);
 
             return buffer;
         }
@@ -6024,14 +5848,7 @@ namespace Unity.Splines.Examples
         {
             int requiredLength = count * 3;
             EnsureBufferCapacity(ref buffer, requiredLength);
-            for (int index = 0; index < count; index++)
-            {
-                int flatIndex = index * 3;
-                Vector3 value = values[start + index];
-                buffer[flatIndex] = value.x;
-                buffer[flatIndex + 1] = value.y;
-                buffer[flatIndex + 2] = value.z;
-            }
+            CunningUnityCoordinates.PackCunningVector3Range(values, start, count, buffer, 0);
 
             return buffer;
         }
@@ -6097,6 +5914,7 @@ namespace Unity.Splines.Examples
 
         private bool TryApplyPackedFloatDirtyRanges(
             float[] current,
+            float[] previous,
             IReadOnlyList<DirtyRange> dirtyRanges,
             int componentCount,
             ref float[] buffer,
@@ -6108,13 +5926,31 @@ namespace Unity.Splines.Examples
                 return false;
             }
 
+            var currentBits = System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(current.AsSpan());
+            var previousBits = System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(previous.AsSpan());
+            m_ChangedUploadRanges.Clear();
+            foreach (var range in dirtyRanges)
+            {
+                RoadRuntimePerformance.RecordCandidateUpload(range.count, componentCount);
+                int first = range.start * componentCount;
+                int end = (range.start + range.count) * componentCount;
+                while (first < end && currentBits[first] == previousBits[first]) first++;
+                if (first == end) continue;
+                int last = end - 1;
+                while (last > first && currentBits[last] == previousBits[last]) last--;
+                int startElement = first / componentCount;
+                AddDirtyRange(m_ChangedUploadRanges, startElement, last / componentCount - startElement + 1);
+            }
+            dirtyRanges = m_ChangedUploadRanges;
             PrepareDirtyRangeBuffers(dirtyRanges, out int rangeCount, out int totalValueCount);
             if (rangeCount <= 0 || totalValueCount <= 0)
             {
                 return true;
             }
 
-            float[] valueBuffer = CopyPackedFloatDirtyRangesToBuffer(current, dirtyRanges, componentCount, ref buffer, totalValueCount);
+            bool contiguous = rangeCount == 1;
+            float[] valueBuffer = contiguous ? current : CopyPackedFloatDirtyRangesToBuffer(current, dirtyRanges, componentCount, ref buffer, totalValueCount);
+            int valueByteOffset = contiguous ? checked((int)m_CunningDirtyRangeStartBuffer[0] * componentCount * sizeof(float)) : 0;
 
             GCHandle startsHandle = default;
             GCHandle countsHandle = default;
@@ -6125,12 +5961,14 @@ namespace Unity.Splines.Examples
                 countsHandle = GCHandle.Alloc(m_CunningDirtyRangeCountBuffer, GCHandleType.Pinned);
                 valuesHandle = GCHandle.Alloc(valueBuffer, GCHandleType.Pinned);
 
+                long writeStarted = RoadRuntimePerformance.Start();
                 uint updated = nativeUpdate(
                     startsHandle.AddrOfPinnedObject(),
                     countsHandle.AddrOfPinnedObject(),
                     (uint)rangeCount,
-                    valuesHandle.AddrOfPinnedObject(),
+                    IntPtr.Add(valuesHandle.AddrOfPinnedObject(), valueByteOffset),
                     (uint)totalValueCount);
+                RoadRuntimePerformance.RecordRangeWrite(writeStarted, rangeCount, totalValueCount, componentCount);
 
                 if (updated != totalValueCount)
                 {
@@ -6177,7 +6015,9 @@ namespace Unity.Splines.Examples
                 return true;
             }
 
-            int[] valueBuffer = CopyPackedIntDirtyRangesToBuffer(current, dirtyRanges, ref buffer, totalValueCount);
+            bool contiguous = rangeCount == 1;
+            int[] valueBuffer = contiguous ? current : CopyPackedIntDirtyRangesToBuffer(current, dirtyRanges, ref buffer, totalValueCount);
+            int valueByteOffset = contiguous ? checked((int)m_CunningDirtyRangeStartBuffer[0] * sizeof(int)) : 0;
 
             GCHandle startsHandle = default;
             GCHandle countsHandle = default;
@@ -6188,12 +6028,15 @@ namespace Unity.Splines.Examples
                 countsHandle = GCHandle.Alloc(m_CunningDirtyRangeCountBuffer, GCHandleType.Pinned);
                 valuesHandle = GCHandle.Alloc(valueBuffer, GCHandleType.Pinned);
 
+                long writeStarted = RoadRuntimePerformance.Start();
                 uint updated = nativeUpdate(
                     startsHandle.AddrOfPinnedObject(),
                     countsHandle.AddrOfPinnedObject(),
                     (uint)rangeCount,
-                    valuesHandle.AddrOfPinnedObject(),
+                    IntPtr.Add(valuesHandle.AddrOfPinnedObject(), valueByteOffset),
                     (uint)totalValueCount);
+                RoadRuntimePerformance.RecordCandidateUpload(totalValueCount, 1);
+                RoadRuntimePerformance.RecordRangeWrite(writeStarted, rangeCount, totalValueCount, 1);
 
                 if (updated != totalValueCount)
                 {
@@ -6366,7 +6209,7 @@ namespace Unity.Splines.Examples
                 bool differs = false;
                 for (int componentIndex = 0; componentIndex < componentCount; componentIndex++)
                 {
-                    if (!Mathf.Approximately(previous[componentStart + componentIndex], current[componentStart + componentIndex]))
+                    if (!SameBits(previous[componentStart + componentIndex], current[componentStart + componentIndex]))
                     {
                         differs = true;
                         break;
@@ -6392,7 +6235,7 @@ namespace Unity.Splines.Examples
                 bool differs = false;
                 for (int componentIndex = 0; componentIndex < componentCount; componentIndex++)
                 {
-                    if (!Mathf.Approximately(previous[componentStart + componentIndex], current[componentStart + componentIndex]))
+                    if (!SameBits(previous[componentStart + componentIndex], current[componentStart + componentIndex]))
                     {
                         differs = true;
                         break;
@@ -6506,8 +6349,12 @@ namespace Unity.Splines.Examples
         }
 
 
+        internal RoadRuntimePerformance.RoadRefreshTiming LastRefreshTiming { get; private set; }
+
         public void LoftAllRoads()
         {
+            var timing = new RoadRuntimePerformance.RoadRefreshTiming();
+            using var semanticReads = ReadSemanticsForRefresh();
             try
             {
 #if UNITY_EDITOR
@@ -6527,7 +6374,9 @@ namespace Unity.Splines.Examples
                     return;
                 }
 
+                long phaseStarted = RoadRuntimePerformance.Start();
                 bool geometryChanged = RebuildDirtySplineGeometryCachesIfNeeded();
+                timing.geometryMilliseconds = RoadRuntimePerformance.Elapsed(phaseStarted);
                 BuildDownstreamRefreshSplineIndices();
                 if (!geometryChanged && m_DownstreamRefreshSplineIndices.Count == 0)
                 {
@@ -6538,7 +6387,9 @@ namespace Unity.Splines.Examples
                 {
                     try
                     {
+                        phaseStarted = RoadRuntimePerformance.Start();
                         RefreshCunningDomainObjects(m_LastChangedDomainMask);
+                        timing.uploadMilliseconds = RoadRuntimePerformance.Elapsed(phaseStarted);
                     }
                     catch (System.Exception e)
                     {
@@ -6550,7 +6401,9 @@ namespace Unity.Splines.Examples
                 try
                 {
                     // 生成车道中线Spline
+                    phaseStarted = RoadRuntimePerformance.Start();
                     CreateLaneSplines(m_DownstreamRefreshSplineIndices);
+                        timing.lanesMilliseconds = RoadRuntimePerformance.Elapsed(phaseStarted);
                 }
                 catch (System.Exception e)
                 {
@@ -6581,7 +6434,9 @@ namespace Unity.Splines.Examples
                 // 收集采样点
                 try
                 {
+                    phaseStarted = RoadRuntimePerformance.Start();
                     CollectSamplePoints(m_DownstreamRefreshSplineIndices);
+                        timing.samplesMilliseconds = RoadRuntimePerformance.Elapsed(phaseStarted);
                 }
                 catch (System.Exception e)
                 {
@@ -6601,6 +6456,7 @@ namespace Unity.Splines.Examples
             {
                 Debug.LogError($"Error in LoftAllRoads: {e.Message}\n{e.StackTrace}");
             }
+            finally { LastRefreshTiming = timing; }
         }
         
         // 创建车道中线Spline
@@ -7022,25 +6878,13 @@ namespace Unity.Splines.Examples
 
             // 从中心线开始,向两侧生成车道
             int vertexOffset = vertexIndexOffset;
-            float currentOffset = -halfWidth; // 从最左侧开始
 
             // 生成所有车道
             for (int lane = 0; lane < totalLaneCount; lane++)
             {
-                if (lane == 0) // 最左侧的车道
-                {
-                    // 向左延长1.2倍，但保持右侧边界不变
-                    float extendedStartOffset = currentOffset * 1.2f; // 向左延长1.2倍
-                    GenerateLaneMesh(pathPoints, pathNormals, pathTangents, extendedStartOffset, currentOffset + laneWidth, 
-                        vertexOffset, segmentCount, roadData.meshOffset);
-                }
-                else
-                {
-                    // 其他车道保持不变
-                    GenerateLaneMesh(pathPoints, pathNormals, pathTangents, currentOffset, currentOffset + laneWidth, 
-                        vertexOffset, segmentCount, roadData.meshOffset);
-                }
-                currentOffset += laneWidth;
+                float currentOffset = GetLaneStartOffset((int)totalLaneCount, laneWidth, lane);
+                GenerateLaneMesh(pathPoints, pathNormals, pathTangents, currentOffset, currentOffset + laneWidth,
+                    vertexOffset, segmentCount, roadData.meshOffset);
                 vertexOffset = m_Positions.Count;
             }
             
@@ -7057,7 +6901,7 @@ namespace Unity.Splines.Examples
                     // 生成左侧路缘
                     GenerateCurbMesh(pathPoints, pathNormals, pathTangents, curbInnerOffset, curbOuterOffset,
                         m_CurbLeftPositions.Count, segmentCount, roadData.meshOffset, roadData.curbHeight,
-                        m_CurbLeftPositions, m_CurbLeftNormals, m_CurbLeftTextures, m_CurbLeftIndices,
+                        m_CurbLeftPositions, m_CurbLeftNormals, m_CurbLeftTextures,
                         true); // 左侧路缘
                     
                     // 如果启用了马路牙子，生成左侧马路牙子
@@ -7070,7 +6914,7 @@ namespace Unity.Splines.Examples
                         // 生成左侧马路牙子（使用带倒角的方法）
                         GenerateRoadEdgeMeshWithChamfer(pathPoints, pathNormals, pathTangents, roadEdgeInnerOffset, roadEdgeOuterOffset,
                             m_RoadEdgeLeftPositions.Count, segmentCount, roadData.meshOffset, roadData.roadEdgeHeight,
-                            m_RoadEdgeLeftPositions, m_RoadEdgeLeftNormals, m_RoadEdgeLeftTextures, m_RoadEdgeLeftIndices,
+                            m_RoadEdgeLeftPositions, m_RoadEdgeLeftNormals, m_RoadEdgeLeftTextures,
                             true); // 左侧马路牙子
                         
                         // 人行道的起始位置需要考虑路缘和马路牙子宽度
@@ -7078,7 +6922,7 @@ namespace Unity.Splines.Examples
                             -halfWidth - roadData.curbWidth - roadData.roadEdgeWidth - leftSidewalkWidth, 
                             -halfWidth - roadData.curbWidth - roadData.roadEdgeWidth, 
                             m_SidewalkLeftPositions.Count, segmentCount, roadData.meshOffset, 
-                            m_SidewalkLeftPositions, m_SidewalkLeftNormals, m_SidewalkLeftTextures, m_SidewalkLeftIndices,
+                            m_SidewalkLeftPositions, m_SidewalkLeftNormals, m_SidewalkLeftTextures,
                             false); // 左侧人行道不翻转UV
                             
                         // 在人行道外侧添加马路牙子
@@ -7088,7 +6932,7 @@ namespace Unity.Splines.Examples
                         // 生成左侧人行道外侧的马路牙子（使用带倒角的方法，倒角在最外侧）
                         GenerateOuterRoadEdgeMeshWithChamfer(pathPoints, pathNormals, pathTangents, outerRoadEdgeInnerOffset, outerRoadEdgeOuterOffset,
                             m_RoadEdgeOuterLeftPositions.Count, segmentCount, roadData.meshOffset, roadData.roadEdgeHeight,
-                            m_RoadEdgeOuterLeftPositions, m_RoadEdgeOuterLeftNormals, m_RoadEdgeOuterLeftTextures, m_RoadEdgeOuterLeftIndices,
+                            m_RoadEdgeOuterLeftPositions, m_RoadEdgeOuterLeftNormals, m_RoadEdgeOuterLeftTextures,
                             true); // 左侧外部马路牙子，倒角在最外侧
                     }
                     else
@@ -7096,7 +6940,7 @@ namespace Unity.Splines.Examples
                         // 不启用马路牙子，直接生成人行道
                         GenerateSidewalkMesh(pathPoints, pathNormals, pathTangents, -halfWidth - roadData.curbWidth - leftSidewalkWidth, -halfWidth - roadData.curbWidth, 
                             m_SidewalkLeftPositions.Count, segmentCount, roadData.meshOffset, 
-                            m_SidewalkLeftPositions, m_SidewalkLeftNormals, m_SidewalkLeftTextures, m_SidewalkLeftIndices,
+                            m_SidewalkLeftPositions, m_SidewalkLeftNormals, m_SidewalkLeftTextures,
                             false); // 左侧人行道不翻转UV
                     }
                 }
@@ -7105,7 +6949,7 @@ namespace Unity.Splines.Examples
                     // 不启用路缘，直接生成人行道
                     GenerateSidewalkMesh(pathPoints, pathNormals, pathTangents, -halfWidth - leftSidewalkWidth, -halfWidth, 
                         m_SidewalkLeftPositions.Count, segmentCount, roadData.meshOffset, 
-                        m_SidewalkLeftPositions, m_SidewalkLeftNormals, m_SidewalkLeftTextures, m_SidewalkLeftIndices,
+                        m_SidewalkLeftPositions, m_SidewalkLeftNormals, m_SidewalkLeftTextures,
                         false); // 左侧人行道不翻转UV
                 }
             }
@@ -7123,7 +6967,7 @@ namespace Unity.Splines.Examples
                     // 生成右侧路缘
                     GenerateCurbMesh(pathPoints, pathNormals, pathTangents, curbInnerOffset, curbOuterOffset,
                         m_CurbRightPositions.Count, segmentCount, roadData.meshOffset, roadData.curbHeight,
-                        m_CurbRightPositions, m_CurbRightNormals, m_CurbRightTextures, m_CurbRightIndices,
+                        m_CurbRightPositions, m_CurbRightNormals, m_CurbRightTextures,
                         false); // 右侧路缘
                     
                     // 如果启用了马路牙子，生成右侧马路牙子
@@ -7136,7 +6980,7 @@ namespace Unity.Splines.Examples
                         // 生成右侧马路牙子（使用带倒角的方法）
                         GenerateRoadEdgeMeshWithChamfer(pathPoints, pathNormals, pathTangents, roadEdgeInnerOffset, roadEdgeOuterOffset,
                             m_RoadEdgeRightPositions.Count, segmentCount, roadData.meshOffset, roadData.roadEdgeHeight,
-                            m_RoadEdgeRightPositions, m_RoadEdgeRightNormals, m_RoadEdgeRightTextures, m_RoadEdgeRightIndices,
+                            m_RoadEdgeRightPositions, m_RoadEdgeRightNormals, m_RoadEdgeRightTextures,
                             false); // 右侧马路牙子
                         
                         // 人行道的起始位置需要考虑路缘和马路牙子宽度
@@ -7144,7 +6988,7 @@ namespace Unity.Splines.Examples
                             halfWidth + roadData.curbWidth + roadData.roadEdgeWidth, 
                             halfWidth + roadData.curbWidth + roadData.roadEdgeWidth + rightSidewalkWidth, 
                             m_SidewalkRightPositions.Count, segmentCount, roadData.meshOffset, 
-                            m_SidewalkRightPositions, m_SidewalkRightNormals, m_SidewalkRightTextures, m_SidewalkRightIndices,
+                            m_SidewalkRightPositions, m_SidewalkRightNormals, m_SidewalkRightTextures,
                             true); // 右侧人行道翻转UV
                             
                         // 在人行道外侧添加马路牙子
@@ -7154,7 +6998,7 @@ namespace Unity.Splines.Examples
                         // 生成右侧人行道外侧的马路牙子（使用带倒角的方法，倒角在最外侧）
                         GenerateOuterRoadEdgeMeshWithChamfer(pathPoints, pathNormals, pathTangents, outerRoadEdgeInnerOffset, outerRoadEdgeOuterOffset,
                             m_RoadEdgeOuterRightPositions.Count, segmentCount, roadData.meshOffset, roadData.roadEdgeHeight,
-                            m_RoadEdgeOuterRightPositions, m_RoadEdgeOuterRightNormals, m_RoadEdgeOuterRightTextures, m_RoadEdgeOuterRightIndices,
+                            m_RoadEdgeOuterRightPositions, m_RoadEdgeOuterRightNormals, m_RoadEdgeOuterRightTextures,
                             false); // 右侧外部马路牙子，倒角在最外侧
                     }
                     else
@@ -7162,7 +7006,7 @@ namespace Unity.Splines.Examples
                         // 不启用马路牙子，直接生成人行道
                         GenerateSidewalkMesh(pathPoints, pathNormals, pathTangents, halfWidth + roadData.curbWidth, halfWidth + roadData.curbWidth + rightSidewalkWidth, 
                             m_SidewalkRightPositions.Count, segmentCount, roadData.meshOffset, 
-                            m_SidewalkRightPositions, m_SidewalkRightNormals, m_SidewalkRightTextures, m_SidewalkRightIndices,
+                            m_SidewalkRightPositions, m_SidewalkRightNormals, m_SidewalkRightTextures,
                             true); // 右侧人行道翻转UV
                     }
                 }
@@ -7171,7 +7015,7 @@ namespace Unity.Splines.Examples
                     // 不启用路缘，直接生成人行道
                     GenerateSidewalkMesh(pathPoints, pathNormals, pathTangents, halfWidth, halfWidth + rightSidewalkWidth, 
                         m_SidewalkRightPositions.Count, segmentCount, roadData.meshOffset, 
-                        m_SidewalkRightPositions, m_SidewalkRightNormals, m_SidewalkRightTextures, m_SidewalkRightIndices,
+                        m_SidewalkRightPositions, m_SidewalkRightNormals, m_SidewalkRightTextures,
                         true); // 右侧人行道翻转UV
                 }
             }
@@ -7184,15 +7028,7 @@ namespace Unity.Splines.Examples
             // 获取当前正在处理的roadData
             var roadData = m_RoadDatas[m_CurrentProcessingSplineIndex];
             
-            // 计算道路总长度
-            float totalLength = 0;
-            for(int i = 0; i < pathPoints.Count - 1; i++) {
-                totalLength += Vector3.Distance(pathPoints[i], pathPoints[i + 1]);
-            }
-            
-            // 根据道路长度计算UV的缩放比例
-            float uvScale = totalLength / 10.0f; // 每10个单位长度重复一次纹理
-            
+            var frames = GetProfilePathFrames(pathPoints, pathNormals, pathTangents);
             float accumulatedLength = 0;
             float baseV = m_CurrentProcessingSegmentStartArcLength * 0.1f;
             
@@ -7200,17 +7036,14 @@ namespace Unity.Splines.Examples
             {
                 Vector3 position = pathPoints[i];
                 Vector3 normal = pathNormals[i];
-                Vector3 tangent = pathTangents[i];
-                Vector3 biNormal = Vector3.Cross(normal, tangent).normalized;
+                Vector3 biNormal = frames.binormals[i];
 
                 // 添加车道两侧的顶点，确保应用meshOffset
                 Vector3 leftPoint = position + biNormal * startOffset + Vector3.up * roadData.meshOffset;
                 Vector3 rightPoint = position + biNormal * endOffset + Vector3.up * roadData.meshOffset;
                 
                 // 计算当前点到起点的累积长度
-                if(i > 0) {
-                    accumulatedLength += Vector3.Distance(pathPoints[i], pathPoints[i-1]);
-                }
+                accumulatedLength = frames.distances[i];
                 
                 // 添加顶点
                 m_Positions.Add(leftPoint);
@@ -7314,21 +7147,13 @@ namespace Unity.Splines.Examples
         // 生成人行道网格
         private void GenerateSidewalkMesh(List<Vector3> pathPoints, List<Vector3> pathNormals, List<Vector3> pathTangents, 
             float startOffset, float endOffset, int vertexOffset, int segmentCount, float meshOffset,
-            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures, List<int> indices,
+            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures,
             bool flipUV = false)
         {
             // 获取当前正在处理的roadData
             var roadData = m_RoadDatas[m_CurrentProcessingSplineIndex];
             
-            // 计算道路总长度
-            float totalLength = 0;
-            for(int i = 0; i < pathPoints.Count - 1; i++) {
-                totalLength += Vector3.Distance(pathPoints[i], pathPoints[i + 1]);
-            }
-            
-            // 根据道路长度计算UV的缩放比例
-            float uvScale = totalLength / 10.0f; // 每10个单位长度重复一次纹理
-            
+            var frames = GetProfilePathFrames(pathPoints, pathNormals, pathTangents);
             float accumulatedLength = 0;
             float sidewalkHeight = 0.15f; // 人行道高度，略高于道路
             float baseV = m_CurrentProcessingSegmentStartArcLength * 0.1f;
@@ -7337,17 +7162,14 @@ namespace Unity.Splines.Examples
             {
                 Vector3 position = pathPoints[i];
                 Vector3 normal = pathNormals[i];
-                Vector3 tangent = pathTangents[i];
-                Vector3 biNormal = Vector3.Cross(normal, tangent).normalized;
+                Vector3 biNormal = frames.binormals[i];
 
                 // 添加人行道两侧的顶点，稍微抬高一点
                 Vector3 innerPoint = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset + sidewalkHeight);
                 Vector3 outerPoint = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset + sidewalkHeight);
 
                 // 计算当前点到起点的累积长度
-                if(i > 0) {
-                    accumulatedLength += Vector3.Distance(pathPoints[i], pathPoints[i-1]);
-                }
+                accumulatedLength = frames.distances[i];
                 
                 // 添加顶点
                 positions.Add(innerPoint);
@@ -7373,19 +7195,7 @@ namespace Unity.Splines.Examples
                     textures.Add(new Vector2(1 + roadData.uvHorizontalOffset, v));
                 }
 
-                // 添加三角形（除了最后一组顶点）
-                if (i < segmentCount)
-                {
-                    int baseIndex = vertexOffset + i * 2;
-                    // 第一个三角形
-                    indices.Add(baseIndex);
-                    indices.Add(baseIndex + 2);
-                    indices.Add(baseIndex + 1);
-                    // 第二个三角形
-                    indices.Add(baseIndex + 1);
-                    indices.Add(baseIndex + 2);
-                    indices.Add(baseIndex + 3);
-                }
+
             }
 
             RegisterCunningSideStrip(
@@ -7401,40 +7211,38 @@ namespace Unity.Splines.Examples
         // 生成路缘网格
         private void GenerateCurbMesh(List<Vector3> pathPoints, List<Vector3> pathNormals, List<Vector3> pathTangents, 
             float startOffset, float endOffset, int vertexOffset, int segmentCount, float meshOffset, float curbHeight,
-            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures, List<int> indices,
+            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures,
             bool isLeft = true)
         {
             // 获取当前正在处理的roadData
             var roadData = m_RoadDatas[m_CurrentProcessingSplineIndex];
             
-            // 计算道路总长度
-            float totalLength = 0;
-            for(int i = 0; i < pathPoints.Count - 1; i++) {
-                totalLength += Vector3.Distance(pathPoints[i], pathPoints[i + 1]);
-            }
-            
-            // 根据道路长度计算UV的缩放比例，并应用自定义UV缩放
-            float uvScale = totalLength / 10.0f; // 每10个单位长度重复一次纹理
-            
+            var frames = GetProfilePathFrames(pathPoints, pathNormals, pathTangents);
             float accumulatedLength = 0;
             float baseAlong = m_CurrentProcessingSegmentStartArcLength * 0.1f * roadData.curbUVScaleV;
+            float chamferWidth = roadData.curbChamferWidth;
+            float chamferHeight = roadData.curbChamferHeight;
+            float sideU = 0.0f * roadData.curbUVScaleU;
+            float chamferU = 0.2f * roadData.curbUVScaleU;
+            float topInnerU = 0.3f * roadData.curbUVScaleU;
+            float topOuterU = 0.7f * roadData.curbUVScaleU;
+            Vector3 bottomElevation = Vector3.up * roadData.meshOffset;
+            Vector3 topElevation = Vector3.up * (roadData.meshOffset + curbHeight);
+            Vector3 chamferElevation = Vector3.up * (roadData.meshOffset + curbHeight - chamferHeight);
             for (int i = 0; i <= segmentCount; i++)
             {
                 Vector3 position = pathPoints[i];
                 Vector3 normal = pathNormals[i];
-                Vector3 tangent = pathTangents[i];
-                Vector3 biNormal = Vector3.Cross(normal, tangent).normalized;
+                Vector3 biNormal = frames.binormals[i];
 
                 // 计算侧面法线方向
                 Vector3 sideNormal = isLeft ? -biNormal : biNormal; // 侧面法线方向，左侧朝左，右侧朝右
 
                 // 获取倒角参数
-                float chamferWidth = roadData.curbChamferWidth;
-                float chamferHeight = roadData.curbChamferHeight;
                 
                 // 添加路缘底部和顶部的顶点
-                Vector3 bottomInner = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset);
-                Vector3 bottomOuter = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset);
+                Vector3 bottomInner = position + biNormal * startOffset + bottomElevation;
+                Vector3 bottomOuter = position + biNormal * endOffset + bottomElevation;
                 
                 // 添加倒角顶点 - 内侧顶部有倒角
                 Vector3 topInner;
@@ -7443,22 +7251,20 @@ namespace Unity.Splines.Examples
                 if (isLeft)
                 {
                     // 左侧：倒角向右（向道路内侧）
-                    topInner = position + biNormal * (startOffset - chamferWidth) + Vector3.up * (roadData.meshOffset + curbHeight);
-                    chamferPoint = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset + curbHeight - chamferHeight);
+                    topInner = position + biNormal * (startOffset - chamferWidth) + topElevation;
+                    chamferPoint = position + biNormal * startOffset + chamferElevation;
                 }
                 else
                 {
                     // 右侧：倒角向左（向道路内侧）
-                    topInner = position + biNormal * (startOffset + chamferWidth) + Vector3.up * (roadData.meshOffset + curbHeight);
-                    chamferPoint = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset + curbHeight - chamferHeight);
+                    topInner = position + biNormal * (startOffset + chamferWidth) + topElevation;
+                    chamferPoint = position + biNormal * startOffset + chamferElevation;
                 }
                 
-                Vector3 topOuter = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset + curbHeight);
+                Vector3 topOuter = position + biNormal * endOffset + topElevation;
 
                 // 计算当前点到起点的累积长度
-                if(i > 0) {
-                    accumulatedLength += Vector3.Distance(pathPoints[i], pathPoints[i-1]);
-                }
+                accumulatedLength = frames.distances[i];
                 
                 // 添加顶点 - 现在有5个顶点
                 positions.Add(bottomInner); // 0 - 底部内侧
@@ -7483,10 +7289,6 @@ namespace Unity.Splines.Examples
                 float v = baseAlong + accumulatedLength * 0.1f * roadData.curbUVScaleV;
                 
                 // 使用不同的U坐标来确保顶面能够正确展开
-                float sideU = 0.0f * roadData.curbUVScaleU;     // 侧面U坐标
-                float chamferU = 0.2f * roadData.curbUVScaleU;  // 倒角U坐标
-                float topInnerU = 0.3f * roadData.curbUVScaleU; // 顶面内侧U坐标
-                float topOuterU = 0.7f * roadData.curbUVScaleU; // 顶面外侧U坐标
                 
                 // 添加UV
                 textures.Add(new Vector2(sideU, v));     // 底部内侧
@@ -7495,125 +7297,7 @@ namespace Unity.Splines.Examples
                 textures.Add(new Vector2(topInnerU, v)); // 顶部内侧
                 textures.Add(new Vector2(topOuterU, v)); // 顶部外侧 - 使用不同的U坐标，确保顶面展开
 
-                // 添加三角形（除了最后一组顶点）
-                if (i < segmentCount)
-                {
-                    int baseIndex = vertexOffset + i * 5; // 现在每个段有5个顶点
-                    
-                    // 添加底面三角形生成代码
-                    if (isLeft)
-                    {
-                        // 左侧路缘底面三角形顺序
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 1);
-                        
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 6);
-                    }
-                    else
-                    {
-                        // 右侧路缘底面三角形顺序（反向）
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 5);
-                        
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 5);
-                    }
-                    
-                    // 顶面 - 法线向上
-                    if (isLeft)
-                    {
-                        // 左侧路缘顶面三角形顺序
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 8);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 9);
-                        indices.Add(baseIndex + 8);
-                    }
-                    else
-                    {
-                        // 右侧路缘顶面三角形顺序（反向）
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 4);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 9);
-                    }
-                    
-                    // 内侧面 - 现在分为两部分：底部到倒角点，倒角点到顶部
-                    if (isLeft)
-                    {
-                        // 左侧路缘内侧面底部三角形顺序
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 5);
-                        
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 5);
-                        
-                        // 左侧路缘内侧面顶部三角形顺序
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 7);
-                        
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 7);
-                    }
-                    else
-                    {
-                        // 右侧路缘内侧面底部三角形顺序（反向）
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 2);
-                        
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 7);
-                        
-                        // 右侧路缘内侧面顶部三角形顺序（反向）
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 3);
-                        
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 8);
-                    }
-                    
-                    // 外侧面 - 法线朝向人行道
-                    if (isLeft)
-                    {
-                        // 左侧路缘外侧面三角形顺序
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 4);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 9);
-                    }
-                    else
-                    {
-                        // 右侧路缘外侧面三角形顺序（反向）
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 6);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 9);
-                        indices.Add(baseIndex + 6);
-                    }
-                }
+
             }
 
             RegisterCunningSideStrip(
@@ -7796,6 +7480,14 @@ namespace Unity.Splines.Examples
 
         private void OnDrawGizmos()
         {
+            long started = RoadGizmoProfiler.Begin();
+            m_RoadLabelCount = 0;
+            try { DrawRoadGizmosCore(); DrawQueuedRoadLabels(); }
+            finally { RoadGizmoProfiler.End(started, "road"); }
+        }
+
+        private void DrawRoadGizmosCore()
+        {
             // 检查是否应该显示Gizmos
             if (m_Spline == null || LoftSplines == null || LoftSplines.Count == 0 || !s_ShowLaneGizmos)
                 return;
@@ -7806,6 +7498,8 @@ namespace Unity.Splines.Examples
             #endif
 
             // 绘制车道网格的连线
+            if (m_RoadGizmoSamples.Count > LoftSplines.Count)
+                m_RoadGizmoSamples.RemoveRange(LoftSplines.Count, m_RoadGizmoSamples.Count - LoftSplines.Count);
             DrawLaneMeshLines();
 
             // 设置边缘线的颜色
@@ -7890,7 +7584,7 @@ namespace Unity.Splines.Examples
                 // 计算路径上的采样点
                 float splineLength = spline.GetLength();
                 int segmentCount = Mathf.Max(2, Mathf.CeilToInt(splineLength / SegmentUnitLength));
-                float step = 1f / segmentCount;
+                var displaySamples = GetRoadGizmoSamples(splineIndex, spline, segmentCount);
                 
                 // 绘制左侧人行道边缘线
                 if (leftSidewalkWidth > 0)
@@ -7900,9 +7594,8 @@ namespace Unity.Splines.Examples
                     
                     for (int i = 0; i <= segmentCount; i++)
                     {
-                        float t = i * step;
-                        Vector3 position = spline.EvaluatePosition(t);
-                        Vector3 tangent = spline.EvaluateTangent(t);
+                        Vector3 position = displaySamples.positions[i];
+                        Vector3 tangent = displaySamples.tangents[i];
                         tangent = tangent.normalized;
                         Vector3 normal = Vector3.up;
                         Vector3 biNormal = Vector3.Cross(normal, tangent).normalized;
@@ -7936,9 +7629,8 @@ namespace Unity.Splines.Examples
                     
                     for (int i = 0; i <= segmentCount; i++)
                     {
-                        float t = i * step;
-                        Vector3 position = spline.EvaluatePosition(t);
-                        Vector3 tangent = spline.EvaluateTangent(t);
+                        Vector3 position = displaySamples.positions[i];
+                        Vector3 tangent = displaySamples.tangents[i];
                         tangent = tangent.normalized;
                         Vector3 normal = Vector3.up;
                         Vector3 biNormal = Vector3.Cross(normal, tangent).normalized;
@@ -8225,40 +7917,38 @@ namespace Unity.Splines.Examples
         // 生成带倒角的马路牙子网格
         private void GenerateRoadEdgeMeshWithChamfer(List<Vector3> pathPoints, List<Vector3> pathNormals, List<Vector3> pathTangents, 
             float startOffset, float endOffset, int vertexOffset, int segmentCount, float meshOffset, float roadEdgeHeight,
-            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures, List<int> indices,
+            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures,
             bool isLeft = true)
         {
             // 获取当前正在处理的roadData
             var roadData = m_RoadDatas[m_CurrentProcessingSplineIndex];
             
-            // 计算道路总长度
-            float totalLength = 0;
-            for(int i = 0; i < pathPoints.Count - 1; i++) {
-                totalLength += Vector3.Distance(pathPoints[i], pathPoints[i + 1]);
-            }
-            
-            // 根据道路长度计算UV的缩放比例，并应用自定义UV缩放
-            float uvScale = totalLength / 10.0f; // 每10个单位长度重复一次纹理
-            
+            var frames = GetProfilePathFrames(pathPoints, pathNormals, pathTangents);
             float accumulatedLength = 0;
             float baseAlong = m_CurrentProcessingSegmentStartArcLength * 0.1f * roadData.roadEdgeUVScaleV;
+            float chamferWidth = roadData.roadEdgeChamferWidth;
+            float chamferHeight = roadData.roadEdgeChamferHeight;
+            float sideV = 0.0f * roadData.roadEdgeUVScaleU;
+            float chamferV = 0.2f * roadData.roadEdgeUVScaleU;
+            float topInnerV = 0.3f * roadData.roadEdgeUVScaleU;
+            float topOuterV = 0.7f * roadData.roadEdgeUVScaleU;
+            Vector3 bottomElevation = Vector3.up * roadData.meshOffset;
+            Vector3 topElevation = Vector3.up * (roadData.meshOffset + roadEdgeHeight);
+            Vector3 chamferElevation = Vector3.up * (roadData.meshOffset + roadEdgeHeight - chamferHeight);
             for (int i = 0; i <= segmentCount; i++)
             {
                 Vector3 position = pathPoints[i];
                 Vector3 normal = pathNormals[i];
-                Vector3 tangent = pathTangents[i];
-                Vector3 biNormal = Vector3.Cross(normal, tangent).normalized;
+                Vector3 biNormal = frames.binormals[i];
 
                 // 计算侧面法线方向
                 Vector3 sideNormal = isLeft ? -biNormal : biNormal; // 侧面法线方向，左侧朝左，右侧朝右
 
                 // 获取倒角参数
-                float chamferWidth = roadData.roadEdgeChamferWidth;
-                float chamferHeight = roadData.roadEdgeChamferHeight;
                 
                 // 添加马路牙子底部和顶部的顶点
-                Vector3 bottomInner = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset);
-                Vector3 bottomOuter = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset);
+                Vector3 bottomInner = position + biNormal * startOffset + bottomElevation;
+                Vector3 bottomOuter = position + biNormal * endOffset + bottomElevation;
                 
                 // 添加倒角顶点 - 内侧顶部有倒角
                 Vector3 topInner;
@@ -8267,22 +7957,20 @@ namespace Unity.Splines.Examples
                 if (isLeft)
                 {
                     // 左侧：倒角向右（向道路内侧）
-                    topInner = position + biNormal * (startOffset - chamferWidth) + Vector3.up * (roadData.meshOffset + roadEdgeHeight);
-                    chamferPoint = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset + roadEdgeHeight - chamferHeight);
+                    topInner = position + biNormal * (startOffset - chamferWidth) + topElevation;
+                    chamferPoint = position + biNormal * startOffset + chamferElevation;
                 }
                 else
                 {
                     // 右侧：倒角向左（向道路内侧）
-                    topInner = position + biNormal * (startOffset + chamferWidth) + Vector3.up * (roadData.meshOffset + roadEdgeHeight);
-                    chamferPoint = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset + roadEdgeHeight - chamferHeight);
+                    topInner = position + biNormal * (startOffset + chamferWidth) + topElevation;
+                    chamferPoint = position + biNormal * startOffset + chamferElevation;
                 }
                 
-                Vector3 topOuter = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset + roadEdgeHeight);
+                Vector3 topOuter = position + biNormal * endOffset + topElevation;
 
                 // 计算当前点到起点的累积长度
-                if(i > 0) {
-                    accumulatedLength += Vector3.Distance(pathPoints[i], pathPoints[i-1]);
-                }
+                accumulatedLength = frames.distances[i];
                 
                 // 添加顶点 - 现在有5个顶点
                 positions.Add(bottomInner); // 0 - 底部内侧
@@ -8307,10 +7995,6 @@ namespace Unity.Splines.Examples
                 float v = baseAlong + accumulatedLength * 0.1f * roadData.roadEdgeUVScaleV;
                 
                 // 旋转UV 90度，交换U和V坐标，并确保顶面能够正确展开
-                float sideV = 0.0f * roadData.roadEdgeUVScaleU;     // 侧面V坐标
-                float chamferV = 0.2f * roadData.roadEdgeUVScaleU;  // 倒角V坐标
-                float topInnerV = 0.3f * roadData.roadEdgeUVScaleU; // 顶面内侧V坐标
-                float topOuterV = 0.7f * roadData.roadEdgeUVScaleU; // 顶面外侧V坐标
                 
                 // 添加UV
                 textures.Add(new Vector2(v, sideV));     // 底部内侧
@@ -8319,125 +8003,7 @@ namespace Unity.Splines.Examples
                 textures.Add(new Vector2(v, topInnerV)); // 顶部内侧
                 textures.Add(new Vector2(v, topOuterV)); // 顶部外侧 - 使用不同的V坐标，确保顶面展开
 
-                // 添加三角形（除了最后一组顶点）
-                if (i < segmentCount)
-                {
-                    int baseIndex = vertexOffset + i * 5; // 现在每个段有5个顶点
-                    
-                    // 添加底面三角形生成代码
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子底面三角形顺序
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 1);
-                        
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 6);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子底面三角形顺序（反向）
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 5);
-                        
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 5);
-                    }
-                    
-                    // 顶面 - 法线向上
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子顶面三角形顺序
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 8);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 9);
-                        indices.Add(baseIndex + 8);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子顶面三角形顺序（反向）
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 4);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 9);
-                    }
-                    
-                    // 内侧面 - 现在分为两部分：底部到倒角点，倒角点到顶部
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子内侧面底部三角形顺序
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 5);
-                        
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 5);
-                        
-                        // 左侧马路牙子内侧面顶部三角形顺序
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 7);
-                        
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 7);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子内侧面底部三角形顺序（反向）
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 2);
-                        
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 7);
-                        
-                        // 右侧马路牙子内侧面顶部三角形顺序（反向）
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 3);
-                        
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 8);
-                    }
-                    
-                    // 外侧面 - 法线朝向人行道
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子外侧面三角形顺序
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 4);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 9);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子外侧面三角形顺序（反向）
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 6);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 9);
-                        indices.Add(baseIndex + 6);
-                    }
-                }
+
             }
 
             RegisterCunningSideStrip(
@@ -8486,62 +8052,60 @@ namespace Unity.Splines.Examples
         // 生成人行道外侧马路牙子的网格，倒角在最外侧
         private void GenerateOuterRoadEdgeMeshWithChamfer(List<Vector3> pathPoints, List<Vector3> pathNormals, List<Vector3> pathTangents, 
             float startOffset, float endOffset, int vertexOffset, int segmentCount, float meshOffset, float roadEdgeHeight,
-            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures, List<int> indices,
+            List<Vector3> positions, List<Vector3> normals, List<Vector2> textures,
             bool isLeft = true)
         {
             // 获取当前正在处理的roadData
             var roadData = m_RoadDatas[m_CurrentProcessingSplineIndex];
             
-            // 计算道路总长度
-            float totalLength = 0;
-            for(int i = 0; i < pathPoints.Count - 1; i++) {
-                totalLength += Vector3.Distance(pathPoints[i], pathPoints[i + 1]);
-            }
-            
-            // 根据道路长度计算UV的缩放比例，并应用自定义UV缩放
-            float uvScale = totalLength / 10.0f; // 每10个单位长度重复一次纹理
-            
+            var frames = GetProfilePathFrames(pathPoints, pathNormals, pathTangents);
+            float totalLength = frames.totalLength;
+            float uvScale = totalLength / 10.0f;
             float accumulatedLength = 0;
+            float chamferWidth = roadData.roadEdgeChamferWidth;
+            float chamferHeight = roadData.roadEdgeChamferHeight;
+            float sideV = 0.0f * roadData.roadEdgeUVScaleU;
+            float chamferV = 0.2f * roadData.roadEdgeUVScaleU;
+            float topInnerV = 0.3f * roadData.roadEdgeUVScaleU;
+            float topOuterV = 0.7f * roadData.roadEdgeUVScaleU;
+            Vector3 bottomElevation = Vector3.up * roadData.meshOffset;
+            Vector3 topElevation = Vector3.up * (roadData.meshOffset + roadEdgeHeight);
+            Vector3 chamferElevation = Vector3.up * (roadData.meshOffset + roadEdgeHeight - chamferHeight);
             for (int i = 0; i <= segmentCount; i++)
             {
                 Vector3 position = pathPoints[i];
                 Vector3 normal = pathNormals[i];
-                Vector3 tangent = pathTangents[i];
-                Vector3 biNormal = Vector3.Cross(normal, tangent).normalized;
+                Vector3 biNormal = frames.binormals[i];
 
                 // 计算侧面法线方向
                 Vector3 sideNormal = isLeft ? -biNormal : biNormal; // 侧面法线方向，左侧朝左，右侧朝右
 
                 // 获取倒角参数
-                float chamferWidth = roadData.roadEdgeChamferWidth;
-                float chamferHeight = roadData.roadEdgeChamferHeight;
                 
                 // 添加马路牙子底部和顶部的顶点
-                Vector3 bottomInner = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset);
-                Vector3 bottomOuter = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset);
+                Vector3 bottomInner = position + biNormal * startOffset + bottomElevation;
+                Vector3 bottomOuter = position + biNormal * endOffset + bottomElevation;
                 
                 // 添加倒角顶点 - 外侧顶部有倒角
-                Vector3 topInner = position + biNormal * startOffset + Vector3.up * (roadData.meshOffset + roadEdgeHeight);
+                Vector3 topInner = position + biNormal * startOffset + topElevation;
                 Vector3 topOuter;
                 Vector3 chamferPoint;
                 
                 if (isLeft)
                 {
                     // 左侧：倒角向左（向最外侧）
-                    topOuter = position + biNormal * (endOffset + chamferWidth) + Vector3.up * (roadData.meshOffset + roadEdgeHeight);
-                    chamferPoint = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset + roadEdgeHeight - chamferHeight);
+                    topOuter = position + biNormal * (endOffset + chamferWidth) + topElevation;
+                    chamferPoint = position + biNormal * endOffset + chamferElevation;
                 }
                 else
                 {
                     // 右侧：倒角向右（向最外侧）
-                    topOuter = position + biNormal * (endOffset - chamferWidth) + Vector3.up * (roadData.meshOffset + roadEdgeHeight);
-                    chamferPoint = position + biNormal * endOffset + Vector3.up * (roadData.meshOffset + roadEdgeHeight - chamferHeight);
+                    topOuter = position + biNormal * (endOffset - chamferWidth) + topElevation;
+                    chamferPoint = position + biNormal * endOffset + chamferElevation;
                 }
 
                 // 计算当前点到起点的累积长度
-                if(i > 0) {
-                    accumulatedLength += Vector3.Distance(pathPoints[i], pathPoints[i-1]);
-                }
+                accumulatedLength = frames.distances[i];
                 
                 // 添加顶点 - 现在有5个顶点
                 positions.Add(bottomInner); // 0 - 底部内侧
@@ -8566,10 +8130,6 @@ namespace Unity.Splines.Examples
                 float v = (accumulatedLength / totalLength) * uvScale * roadData.roadEdgeUVScaleV;
                 
                 // 旋转UV 90度，交换U和V坐标，并确保顶面能够正确展开
-                float sideV = 0.0f * roadData.roadEdgeUVScaleU;     // 侧面V坐标
-                float chamferV = 0.2f * roadData.roadEdgeUVScaleU;  // 倒角V坐标
-                float topInnerV = 0.3f * roadData.roadEdgeUVScaleU; // 顶面内侧V坐标
-                float topOuterV = 0.7f * roadData.roadEdgeUVScaleU; // 顶面外侧V坐标
                 
                 // 添加UV
                 textures.Add(new Vector2(v, sideV));     // 底部内侧
@@ -8578,126 +8138,12 @@ namespace Unity.Splines.Examples
                 textures.Add(new Vector2(v, topInnerV)); // 顶部内侧
                 textures.Add(new Vector2(v, topOuterV)); // 顶部外侧 - 使用不同的V坐标，确保顶面展开
 
-                // 添加三角形（除了最后一组顶点）
-                if (i < segmentCount)
-                {
-                    int baseIndex = vertexOffset + i * 5; // 现在每个段有5个顶点
-                    
-                    // 添加底面三角形生成代码
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子底面三角形顺序
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 1);
-                        
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 6);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子底面三角形顺序（反向）
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 5);
-                        
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 5);
-                    }
-                    
-                    // 顶面 - 法线向上
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子顶面三角形顺序
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 8);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 9);
-                        indices.Add(baseIndex + 8);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子顶面三角形顺序（反向）
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 4);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 9);
-                    }
-                    
-                    // 内侧面 - 垂直面
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子内侧面三角形顺序
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 5);
-                        
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 8);
-                        indices.Add(baseIndex + 5);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子内侧面三角形顺序（反向）
-                        indices.Add(baseIndex);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 3);
-                        
-                        indices.Add(baseIndex + 3);
-                        indices.Add(baseIndex + 5);
-                        indices.Add(baseIndex + 8);
-                    }
-                    
-                    // 外侧面 - 现在分为两部分：底部到倒角点，倒角点到顶部
-                    if (isLeft)
-                    {
-                        // 左侧马路牙子外侧面底部三角形顺序
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 2);
-                        
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 6);
-                        indices.Add(baseIndex + 7);
-                        
-                        // 左侧马路牙子外侧面顶部三角形顺序
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 4);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 9);
-                    }
-                    else
-                    {
-                        // 右侧马路牙子外侧面底部三角形顺序（反向）
-                        indices.Add(baseIndex + 1);
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 6);
-                        
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 7);
-                        indices.Add(baseIndex + 6);
-                        
-                        // 右侧马路牙子外侧面顶部三角形顺序（反向）
-                        indices.Add(baseIndex + 2);
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 7);
-                        
-                        indices.Add(baseIndex + 4);
-                        indices.Add(baseIndex + 9);
-                        indices.Add(baseIndex + 7);
-                    }
-                }
+
             }
+            RegisterCunningSideStrip(
+                isLeft ? CunningSideStripSource.RoadEdgeOuterLeft : CunningSideStripSource.RoadEdgeOuterRight,
+                vertexOffset, positions.Count - vertexOffset, m_CurrentProcessingSplineIndex,
+                roadData.roadEdgeMaterial, CunningAreaType.RoadEdgeOuter, ringSize: 5);
         }
 
         public void CollectSamplePoints(bool _)
@@ -8783,11 +8229,7 @@ namespace Unity.Splines.Examples
                 return curveTs[curveTs.Count - 1];
             }
 
-            int upperIndex = 1;
-            while (upperIndex < cumulativeLengths.Count && cumulativeLengths[upperIndex] < targetDistance)
-            {
-                upperIndex++;
-            }
+            int upperIndex = RoadArcLengthLookup.FindUpperSample(cumulativeLengths, targetDistance);
 
             int lowerIndex = Mathf.Max(0, upperIndex - 1);
             float lowerDistance = cumulativeLengths[lowerIndex];
@@ -8994,7 +8436,7 @@ namespace Unity.Splines.Examples
             JunctionData junction,
             int splineIndex,
             long markerId,
-            List<LaneJunctionEndpointInfo> destination)
+            List<LaneJunctionEndpointInfo> destination, Vector3? resolvedCenter = null)
         {
             if (junction == null || destination == null || m_LaneMeshDataList == null || m_LaneMeshDataList.Count == 0)
             {
@@ -9018,12 +8460,12 @@ namespace Unity.Splines.Examples
 
                 if (matchesStart)
                 {
-                    AppendLaneEndpointInfo(laneData, junction, useStartBoundary: true, destination);
+                    AppendLaneEndpointInfo(laneData, junction, useStartBoundary: true, destination, resolvedCenter);
                 }
 
                 if (matchesEnd && (!matchesStart || laneData.startMarkerId != laneData.endMarkerId))
                 {
-                    AppendLaneEndpointInfo(laneData, junction, useStartBoundary: false, destination);
+                    AppendLaneEndpointInfo(laneData, junction, useStartBoundary: false, destination, resolvedCenter);
                 }
             }
         }
@@ -9037,7 +8479,7 @@ namespace Unity.Splines.Examples
             LaneMeshData laneData,
             JunctionData junction,
             bool useStartBoundary,
-            List<LaneJunctionEndpointInfo> destination)
+            List<LaneJunctionEndpointInfo> destination, Vector3? resolvedCenter)
         {
             if (laneData == null || laneData.points == null || laneData.points.Count == 0)
             {
@@ -9050,34 +8492,30 @@ namespace Unity.Splines.Examples
                 : Mathf.Max(laneData.points.Count - 2, 0);
 
             Vector3 point = transform.TransformPoint(laneData.points[pointIndex]);
-            Vector3 inwardNormal;
-            if (laneData.points.Count > 1)
+            long markerId = useStartBoundary ? laneData.startMarkerId : laneData.endMarkerId;
+            int knotIndex = useStartBoundary ? laneData.startKnotIndex : laneData.endKnotIndex;
+            Vector3 inwardNormal = Vector3.zero;
+            if (TryResolveConnectedRoadBinding(markerId, laneData.splineIndex, knotIndex,
+                useStartBoundary ? 0f : 1f, knotIndex, out _, out _, out float curveU, out _))
+                inwardNormal = EvaluateSplineWorldTangent(laneData.splineIndex, curveU) * (useStartBoundary ? -1f : 1f);
+            bool followsDivision = TryGetCookedRoadData(laneData.splineIndex, out var endpointData)
+                && endpointData.division != null && endpointData.division.enabled;
+            if ((followsDivision || inwardNormal.sqrMagnitude <= 1e-5f) && laneData.points.Count > 1)
             {
                 Vector3 neighborPoint = transform.TransformPoint(laneData.points[neighborIndex]);
-                inwardNormal = useStartBoundary ? (neighborPoint - point) : (point - neighborPoint);
-            }
-            else
-            {
-                inwardNormal = transform.forward;
+                inwardNormal = point - neighborPoint;
             }
 
             inwardNormal.y = 0f;
             if (inwardNormal.sqrMagnitude <= 1e-5f)
             {
-                inwardNormal = transform.forward;
+                inwardNormal = transform.forward * (useStartBoundary ? -1f : 1f);
                 inwardNormal.y = 0f;
             }
 
             if (inwardNormal.sqrMagnitude > 1e-5f)
             {
                 inwardNormal.Normalize();
-            }
-
-            Vector3 toCenter = junction.GetJunctionCenter() - point;
-            toCenter.y = 0f;
-            if (toCenter.sqrMagnitude > 1e-5f && Vector3.Dot(inwardNormal, toCenter.normalized) < 0f)
-            {
-                inwardNormal = -inwardNormal;
             }
 
             bool isInboundLane = useStartBoundary ? !laneData.isRightLane : laneData.isRightLane;
@@ -9187,14 +8625,6 @@ namespace Unity.Splines.Examples
                 float hue = (localLaneIndex * 0.1f) % 1.0f;
                 Gizmos.color = Color.HSVToRGB(hue, 0.8f, 0.8f);
 
-                // 获取该车道的总长度，用于显示百分比标记
-                float totalLength = 0;
-                for (int i = 0; i < laneData.points.Count - 1; i++)
-                {
-                    totalLength += Vector3.Distance(laneData.points[i], laneData.points[i + 1]);
-                }
-                float runningLength = 0;
-
                 // 连接顶点，绘制车道中心线和边界线
                 for (int i = 0; i < laneData.points.Count - 1; i++)
                 {
@@ -9209,39 +8639,6 @@ namespace Unity.Splines.Examples
                     startPoint.y += extraHeight;
                     endPoint.y += extraHeight;
                     
-                    // 获取左右边界线的点（如果存在）
-                    bool hasBoundaryPoints = laneData.leftBoundaryPoints.Count > i+1 && 
-                                          laneData.rightBoundaryPoints.Count > i+1;
-                    
-                    Vector3 startLeftBoundary, startRightBoundary, endLeftBoundary, endRightBoundary;
-                    
-                    if (hasBoundaryPoints)
-                    {
-                        // 使用存储的边界线点
-                        startLeftBoundary = transform.TransformPoint(laneData.leftBoundaryPoints[i]);
-                        startRightBoundary = transform.TransformPoint(laneData.rightBoundaryPoints[i]);
-                        endLeftBoundary = transform.TransformPoint(laneData.leftBoundaryPoints[i+1]);
-                        endRightBoundary = transform.TransformPoint(laneData.rightBoundaryPoints[i+1]);
-                        
-                        // 应用额外高度
-                        startLeftBoundary.y += extraHeight;
-                        startRightBoundary.y += extraHeight;
-                        endLeftBoundary.y += extraHeight;
-                        endRightBoundary.y += extraHeight;
-                    }
-                    else
-                    {
-                        // 如果没有存储边界线点，则动态计算（兼容旧数据）
-                        float laneWidth = roadData.laneWidth.DefaultValue;
-                        Vector3 lineDirection = (endPoint - startPoint).normalized;
-                        Vector3 perpendicular = Vector3.Cross(Vector3.up, lineDirection).normalized;
-                        
-                        startLeftBoundary = startPoint + perpendicular * (laneWidth / 2);
-                        startRightBoundary = startPoint - perpendicular * (laneWidth / 2);
-                        endLeftBoundary = endPoint + perpendicular * (laneWidth / 2);
-                        endRightBoundary = endPoint - perpendicular * (laneWidth / 2);
-                    }
-                    
                     // 绘制中心线
                     if (s_ShowLaneCenterLines)
                     {
@@ -9251,6 +8648,40 @@ namespace Unity.Splines.Examples
                     // 绘制车道边界线
                     if (s_ShowLaneBoundaryLines)
                     {
+                        // 获取左右边界线的点（如果存在）
+                        bool hasBoundaryPoints = laneData.leftBoundaryPoints.Count > i+1 && 
+                                              laneData.rightBoundaryPoints.Count > i+1;
+                        
+                        Vector3 startLeftBoundary, startRightBoundary, endLeftBoundary, endRightBoundary;
+                        
+                        if (hasBoundaryPoints)
+                        {
+                            // 使用存储的边界线点
+                            startLeftBoundary = transform.TransformPoint(laneData.leftBoundaryPoints[i]);
+                            startRightBoundary = transform.TransformPoint(laneData.rightBoundaryPoints[i]);
+                            endLeftBoundary = transform.TransformPoint(laneData.leftBoundaryPoints[i+1]);
+                            endRightBoundary = transform.TransformPoint(laneData.rightBoundaryPoints[i+1]);
+                            
+                            // 应用额外高度
+                            startLeftBoundary.y += extraHeight;
+                            startRightBoundary.y += extraHeight;
+                            endLeftBoundary.y += extraHeight;
+                            endRightBoundary.y += extraHeight;
+                        }
+                        else
+                        {
+                            // 如果没有存储边界线点，则动态计算（兼容旧数据）
+                            float laneWidth = roadData.laneWidth.DefaultValue;
+                            Vector3 lineDirection = (endPoint - startPoint).normalized;
+                            Vector3 perpendicular = Vector3.Cross(Vector3.up, lineDirection).normalized;
+                            
+                            startLeftBoundary = startPoint + perpendicular * (laneWidth / 2);
+                            startRightBoundary = startPoint - perpendicular * (laneWidth / 2);
+                            endLeftBoundary = endPoint + perpendicular * (laneWidth / 2);
+                            endRightBoundary = endPoint - perpendicular * (laneWidth / 2);
+                        }
+                        
+
                         Gizmos.color = Color.white;
                         Gizmos.DrawLine(startLeftBoundary, endLeftBoundary);
                         Gizmos.DrawLine(startRightBoundary, endRightBoundary);
@@ -9258,11 +8689,6 @@ namespace Unity.Splines.Examples
                         // 恢复原始颜色
                         Gizmos.color = Color.HSVToRGB(hue, 0.8f, 0.8f);
                     }
-                    
-                    // 计算当前线段的长度
-                    float segmentLength = Vector3.Distance(startPoint, endPoint);
-                    runningLength += segmentLength;
-                    float percentComplete = runningLength / totalLength * 100f;
                     
                     // 只在头尾部分显示标签
                     bool isFirstSegment = (i == 0);
@@ -9464,44 +8890,6 @@ namespace Unity.Splines.Examples
             return null;
         }
 
-        // 绘制3D文本标签
-        private void DrawLabel(Vector3 position, string text, Camera camera)
-        {
-#if UNITY_EDITOR
-            UnityEditor.Handles.BeginGUI();
-            
-            // 将3D位置转换为屏幕位置
-            Vector3 screenPos = camera.WorldToScreenPoint(position);
-            
-            // 如果在相机背面或屏幕外，不绘制
-            if (screenPos.z < 0 || screenPos.x < 0 || screenPos.x > Screen.width || 
-                screenPos.y < 0 || screenPos.y > Screen.height)
-            {
-                UnityEditor.Handles.EndGUI();
-                return;
-            }
-            
-            // 创建标签样式
-            GUIStyle style = new GUIStyle();
-            style.normal.textColor = Color.white;
-            style.alignment = TextAnchor.MiddleCenter;
-            style.fontSize = 12;
-            style.fontStyle = FontStyle.Bold;
-            
-            // 计算标签背景大小
-            Vector2 size = style.CalcSize(new GUIContent(text));
-            Rect rect = new Rect(screenPos.x - size.x / 2, Screen.height - screenPos.y - size.y / 2, size.x + 4, size.y + 2);
-            
-            // 绘制标签背景
-            Color backgroundColor = new Color(0, 0, 0, 0.7f);
-            EditorGUI.DrawRect(rect, backgroundColor);
-            
-            // 绘制标签文本
-            GUI.Label(rect, text, style);
-            
-            UnityEditor.Handles.EndGUI();
-#endif
-        }
 
     }
 
@@ -9571,6 +8959,17 @@ namespace Unity.Splines.Examples
                 if (destination == null || destination.Length != source.Count)
                 {
                     destination = new T[source.Count];
+                }
+
+                if (source is T[] array)
+                {
+                    Array.Copy(array, destination, array.Length);
+                    return;
+                }
+                if (source is List<T> list)
+                {
+                    list.CopyTo(destination);
+                    return;
                 }
 
                 for (int index = 0; index < source.Count; index++)

@@ -574,7 +574,7 @@ namespace UnityEditor.Splines.Extension
                 JunctionData.ShowCurves = EditorGUILayout.Toggle("显示曲线", JunctionData.ShowCurves);
                 GUI.enabled = previousEnabled;
 
-                autoUpdateJunction = EditorGUILayout.Toggle("自动更新路口", autoUpdateJunction);
+                LoftRoadBehaviour.AutoUpdateConnectedJunctions = EditorGUILayout.Toggle("自动更新路口", LoftRoadBehaviour.AutoUpdateConnectedJunctions);
             });
 
             DrawOfficialSection(visualTheme, "说明卡", "官方示例模式保留高频说明，不把说明散在按钮 tooltip 里。", () =>

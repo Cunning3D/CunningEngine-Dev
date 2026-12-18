@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
@@ -10,6 +10,9 @@ namespace Unity.Splines.Examples
     public partial class LoftRoadBehaviour
     {
         private const float SegmentRuntimeCurveUEpsilon = 0.0001f;
+
+        private static float GetLaneStartOffset(int laneCount, float laneWidth, int laneIndex)
+            => (laneIndex - laneCount * 0.5f) * laneWidth;
 
         private void BuildSplineGeometryFromLogicalSegments(Spline spline, int splineIndex, LoftRoadExtensionData roadData)
         {
@@ -111,26 +114,22 @@ namespace Unity.Splines.Examples
 
             float totalLaneCount = roadData.leftLaneCount + roadData.rightLaneCount;
             float laneWidth = roadData.laneWidth.DefaultValue;
-            float totalWidth = totalLaneCount * laneWidth;
+            float totalWidth = roadData.CarriagewayWidth;
             float halfWidth = totalWidth / 2f;
             float leftSidewalkWidth = roadData.leftSidewalkWidth.DefaultValue;
             float rightSidewalkWidth = roadData.rightSidewalkWidth.DefaultValue;
 
             int vertexOffset = m_Positions.Count;
-            float currentOffset = -halfWidth;
-            for (int lane = 0; lane < totalLaneCount; lane++)
+            if (roadData.division != null && roadData.division.enabled)
             {
-                if (lane == 0)
-                {
-                    float extendedStartOffset = currentOffset * 1.2f;
-                    GenerateLaneMesh(pathPoints, pathNormals, pathTangents, extendedStartOffset, currentOffset + laneWidth, vertexOffset, segmentCount, roadData.meshOffset);
-                }
-                else
-                {
-                    GenerateLaneMesh(pathPoints, pathNormals, pathTangents, currentOffset, currentOffset + laneWidth, vertexOffset, segmentCount, roadData.meshOffset);
-                }
+                GenerateLaneMesh(pathPoints, pathNormals, pathTangents, -halfWidth, halfWidth, vertexOffset, segmentCount, roadData.meshOffset);
+                BuildDivisionSurface(spline, roadData, segmentDef);
+            }
+            else for (int lane = 0; lane < totalLaneCount; lane++)
+            {
+                float currentOffset = GetLaneStartOffset((int)totalLaneCount, laneWidth, lane);
+                GenerateLaneMesh(pathPoints, pathNormals, pathTangents, currentOffset, currentOffset + laneWidth, vertexOffset, segmentCount, roadData.meshOffset);
 
-                currentOffset += laneWidth;
                 vertexOffset = m_Positions.Count;
             }
 
@@ -153,7 +152,6 @@ namespace Unity.Splines.Examples
                         m_CurbLeftPositions,
                         m_CurbLeftNormals,
                         m_CurbLeftTextures,
-                        m_CurbLeftIndices,
                         true);
 
                     if (roadData.enableRoadEdge)
@@ -173,7 +171,6 @@ namespace Unity.Splines.Examples
                             m_RoadEdgeLeftPositions,
                             m_RoadEdgeLeftNormals,
                             m_RoadEdgeLeftTextures,
-                            m_RoadEdgeLeftIndices,
                             true);
 
                         GenerateSidewalkMesh(
@@ -188,7 +185,6 @@ namespace Unity.Splines.Examples
                             m_SidewalkLeftPositions,
                             m_SidewalkLeftNormals,
                             m_SidewalkLeftTextures,
-                            m_SidewalkLeftIndices,
                             false);
 
                         float outerRoadEdgeInnerOffset = roadEdgeOuterOffset - leftSidewalkWidth;
@@ -206,7 +202,6 @@ namespace Unity.Splines.Examples
                             m_RoadEdgeOuterLeftPositions,
                             m_RoadEdgeOuterLeftNormals,
                             m_RoadEdgeOuterLeftTextures,
-                            m_RoadEdgeOuterLeftIndices,
                             true);
                     }
                     else
@@ -223,7 +218,6 @@ namespace Unity.Splines.Examples
                             m_SidewalkLeftPositions,
                             m_SidewalkLeftNormals,
                             m_SidewalkLeftTextures,
-                            m_SidewalkLeftIndices,
                             false);
                     }
                 }
@@ -241,7 +235,6 @@ namespace Unity.Splines.Examples
                         m_SidewalkLeftPositions,
                         m_SidewalkLeftNormals,
                         m_SidewalkLeftTextures,
-                        m_SidewalkLeftIndices,
                         false);
                 }
             }
@@ -265,7 +258,6 @@ namespace Unity.Splines.Examples
                         m_CurbRightPositions,
                         m_CurbRightNormals,
                         m_CurbRightTextures,
-                        m_CurbRightIndices,
                         false);
 
                     if (roadData.enableRoadEdge)
@@ -285,7 +277,6 @@ namespace Unity.Splines.Examples
                             m_RoadEdgeRightPositions,
                             m_RoadEdgeRightNormals,
                             m_RoadEdgeRightTextures,
-                            m_RoadEdgeRightIndices,
                             false);
 
                         GenerateSidewalkMesh(
@@ -300,7 +291,6 @@ namespace Unity.Splines.Examples
                             m_SidewalkRightPositions,
                             m_SidewalkRightNormals,
                             m_SidewalkRightTextures,
-                            m_SidewalkRightIndices,
                             true);
 
                         float outerRoadEdgeInnerOffset = roadEdgeOuterOffset + rightSidewalkWidth;
@@ -318,7 +308,6 @@ namespace Unity.Splines.Examples
                             m_RoadEdgeOuterRightPositions,
                             m_RoadEdgeOuterRightNormals,
                             m_RoadEdgeOuterRightTextures,
-                            m_RoadEdgeOuterRightIndices,
                             false);
                     }
                     else
@@ -335,7 +324,6 @@ namespace Unity.Splines.Examples
                             m_SidewalkRightPositions,
                             m_SidewalkRightNormals,
                             m_SidewalkRightTextures,
-                            m_SidewalkRightIndices,
                             true);
                     }
                 }
@@ -353,7 +341,6 @@ namespace Unity.Splines.Examples
                         m_SidewalkRightPositions,
                         m_SidewalkRightNormals,
                         m_SidewalkRightTextures,
-                        m_SidewalkRightIndices,
                         true);
                 }
             }
@@ -402,33 +389,13 @@ namespace Unity.Splines.Examples
                 }
 
                 float progress = pathCurveUs[pointIndex];
-                float leftWidth = totalWidth * 0.5f;
-                float rightWidth = totalWidth * 0.5f;
-                float leftOffset = 0f;
-                float rightOffset = 0f;
-
-                if (progress < inOffset && inOffset > SegmentRuntimeCurveUEpsilon)
-                {
-                    float lerpT = Mathf.Clamp01(progress / inOffset);
-                    leftWidth = Mathf.Lerp(inWidth * 0.5f, totalWidth * 0.5f, inCurve.Evaluate(lerpT));
-                    leftOffset = totalWidth * 0.5f - leftWidth;
-                }
-                else if (progress > (1f - outOffset) && outOffset > SegmentRuntimeCurveUEpsilon)
-                {
-                    float lerpT = Mathf.Clamp01((progress - (1f - outOffset)) / outOffset);
-                    rightWidth = Mathf.Lerp(outWidth * 0.5f, totalWidth * 0.5f, 1f - outCurve.Evaluate(lerpT));
-                    rightOffset = totalWidth * 0.5f - rightWidth;
-                }
-
-                leftWidth = Mathf.Max(leftWidth, 0.01f);
-                rightWidth = Mathf.Max(rightWidth, 0.01f);
-
+                Vector2 bounds = RoadIslandProfile.Evaluate(progress, totalWidth, inWidth, outWidth,
+                    inOffset, outOffset, inCurve, outCurve);
                 roadData.AddPoint(pos);
-
                 Vector3 binormal = Vector3.Cross(up, tangent).normalized;
                 Vector3 offsetPos = pos + Vector3.up * roadData.meshOffset;
-                m_Positions.Add(offsetPos - binormal * leftWidth + binormal * leftOffset);
-                m_Positions.Add(offsetPos + binormal * rightWidth - binormal * rightOffset);
+                m_Positions.Add(offsetPos + binormal * bounds.x);
+                m_Positions.Add(offsetPos + binormal * bounds.y);
 
                 m_Normals.Add(up);
                 m_Normals.Add(up);
@@ -478,7 +445,7 @@ namespace Unity.Splines.Examples
             m_CurrentProcessingSegmentEndArcLength = 0f;
         }
 
-        private bool TryBuildSegmentPathLocal(
+        private bool TryBuildSegmentPathLocalUncached(
             Spline spline,
             float startCurveU,
             float endCurveU,
@@ -487,7 +454,7 @@ namespace Unity.Splines.Examples
             out List<Vector3> pathNormals,
             out List<Vector3> pathTangents,
             out List<float> pathCurveUs,
-            out float totalLength)
+            out float totalLength, RoadSplineSampler sampler = null)
         {
             pathPoints = new List<Vector3>();
             pathNormals = new List<Vector3>();
@@ -509,7 +476,7 @@ namespace Unity.Splines.Examples
 
             var denseCurveUs = new List<float>(64);
             var denseLengths = new List<float>(64);
-            BuildSplineArcLengthTable(spline, startCurveU, endCurveU, Mathf.Max(0.5f, desiredSpacing * 0.25f), denseCurveUs, denseLengths);
+            BuildSplineArcLengthTable(spline, startCurveU, endCurveU, Mathf.Max(0.5f, desiredSpacing * 0.25f), denseCurveUs, denseLengths, sampler);
             if (denseCurveUs.Count == 0 || denseLengths.Count == 0)
             {
                 return false;
@@ -526,8 +493,8 @@ namespace Unity.Splines.Examples
             {
                 float targetDistance = totalLength * (stepIndex / (float)stepCount);
                 float curveU = EvaluateCurveUAtArcDistance(denseCurveUs, denseLengths, targetDistance);
-                Vector3 position = spline.EvaluatePosition(curveU);
-                Vector3 tangent = EvaluateLocalSplineTangent(spline, curveU);
+                Vector3 position = (sampler != null ? sampler.EvaluatePosition(curveU) : spline.EvaluatePosition(curveU));
+                Vector3 tangent = EvaluateLocalSplineTangent(spline, curveU, sampler);
 
                 pathPoints.Add(position);
                 pathNormals.Add(Vector3.up);
@@ -538,13 +505,13 @@ namespace Unity.Splines.Examples
             if (pathCurveUs.Count > 0)
             {
                 pathCurveUs[0] = startCurveU;
-                pathPoints[0] = spline.EvaluatePosition(startCurveU);
-                pathTangents[0] = EvaluateLocalSplineTangent(spline, startCurveU);
+                pathPoints[0] = (sampler != null ? sampler.EvaluatePosition(startCurveU) : spline.EvaluatePosition(startCurveU));
+                pathTangents[0] = EvaluateLocalSplineTangent(spline, startCurveU, sampler);
 
                 int lastIndex = pathCurveUs.Count - 1;
                 pathCurveUs[lastIndex] = endCurveU;
-                pathPoints[lastIndex] = spline.EvaluatePosition(endCurveU);
-                pathTangents[lastIndex] = EvaluateLocalSplineTangent(spline, endCurveU);
+                pathPoints[lastIndex] = (sampler != null ? sampler.EvaluatePosition(endCurveU) : spline.EvaluatePosition(endCurveU));
+                pathTangents[lastIndex] = EvaluateLocalSplineTangent(spline, endCurveU, sampler);
             }
 
             return pathPoints.Count >= 2;
@@ -556,7 +523,7 @@ namespace Unity.Splines.Examples
             float endCurveU,
             float desiredStepLength,
             List<float> curveUs,
-            List<float> cumulativeLengths)
+            List<float> cumulativeLengths, RoadSplineSampler sampler = null)
         {
             curveUs.Clear();
             cumulativeLengths.Clear();
@@ -566,8 +533,8 @@ namespace Unity.Splines.Examples
                 return;
             }
 
-            Vector3 startPos = spline.EvaluatePosition(startCurveU);
-            Vector3 endPos = spline.EvaluatePosition(endCurveU);
+            Vector3 startPos = (sampler != null ? sampler.EvaluatePosition(startCurveU) : spline.EvaluatePosition(startCurveU));
+            Vector3 endPos = (sampler != null ? sampler.EvaluatePosition(endCurveU) : spline.EvaluatePosition(endCurveU));
             float chordLength = Vector3.Distance(startPos, endPos);
             int resolution = Mathf.Clamp(Mathf.CeilToInt(Mathf.Max(chordLength, desiredStepLength) / Mathf.Max(0.1f, desiredStepLength)), 8, 128);
 
@@ -579,7 +546,7 @@ namespace Unity.Splines.Examples
             for (int index = 1; index <= resolution; index++)
             {
                 float curveU = Mathf.Lerp(startCurveU, endCurveU, index / (float)resolution);
-                Vector3 current = spline.EvaluatePosition(curveU);
+                Vector3 current = (sampler != null ? sampler.EvaluatePosition(curveU) : spline.EvaluatePosition(curveU));
                 accumulated += Vector3.Distance(previous, current);
                 curveUs.Add(curveU);
                 cumulativeLengths.Add(accumulated);
@@ -605,11 +572,7 @@ namespace Unity.Splines.Examples
                 return curveUs[curveUs.Count - 1];
             }
 
-            int upperIndex = 1;
-            while (upperIndex < cumulativeLengths.Count && cumulativeLengths[upperIndex] < targetDistance)
-            {
-                upperIndex++;
-            }
+            int upperIndex = RoadArcLengthLookup.FindUpperSample(cumulativeLengths, targetDistance);
 
             int lowerIndex = Mathf.Max(0, upperIndex - 1);
             float lowerDistance = cumulativeLengths[lowerIndex];
@@ -620,14 +583,14 @@ namespace Unity.Splines.Examples
             return Mathf.Lerp(curveUs[lowerIndex], curveUs[upperIndex], lerp);
         }
 
-        private static Vector3 EvaluateLocalSplineTangent(Spline spline, float curveU)
+        private static Vector3 EvaluateLocalSplineTangent(Spline spline, float curveU, RoadSplineSampler sampler = null)
         {
             if (spline == null || spline.Count < 2)
             {
                 return Vector3.forward;
             }
 
-            Vector3 tangent = spline.EvaluateTangent(curveU);
+            Vector3 tangent = sampler != null ? sampler.EvaluateTangent(curveU) : spline.EvaluateTangent(curveU);
             if (tangent.sqrMagnitude > 1e-6f)
             {
                 return tangent.normalized;
@@ -636,7 +599,8 @@ namespace Unity.Splines.Examples
             float delta = 0.001f;
             float back = Mathf.Max(0f, curveU - delta);
             float forward = Mathf.Min(1f, curveU + delta);
-            Vector3 direction = spline.EvaluatePosition(forward) - spline.EvaluatePosition(back);
+            Vector3 direction = sampler != null ? sampler.EvaluatePosition(forward) - sampler.EvaluatePosition(back)
+                : spline.EvaluatePosition(forward) - spline.EvaluatePosition(back);
             return direction.sqrMagnitude > 1e-6f ? direction.normalized : Vector3.forward;
         }
 
@@ -696,23 +660,28 @@ namespace Unity.Splines.Examples
             return ResolveKnotIndexAtCurveU(spline, fallbackCurveU, fallbackIndex);
         }
 
-        private static int ResolveKnotIndexAtCurveU(Spline spline, float curveU, int fallbackIndex)
+        internal static int ResolveKnotIndexAtCurveU(Spline spline, float curveU, int fallbackIndex)
         {
-            if (spline == null || spline.Count <= 0)
+            if (spline == null || spline.Count <= 0) return fallbackIndex;
+            int fallback = Mathf.Clamp(fallbackIndex, 0, spline.Count - 1);
+            if (float.IsNaN(curveU)) return fallback;
+            if (!(spline.GetLength() > 0f))
             {
-                return fallbackIndex;
+                for (int i = 0; i < spline.Count; i++)
+                    if (Mathf.Abs(ComputeKnotCurveU(spline, i) - curveU) <= SegmentRuntimeCurveUEpsilon) return i;
+                return fallback;
             }
 
-            for (int knotIndex = 0; knotIndex < spline.Count; knotIndex++)
+            // Find the first knot inside the original tolerance, including coincident knots.
+            int low = 0, high = spline.Count;
+            while (low < high)
             {
-                float knotCurveU = ComputeKnotCurveU(spline, knotIndex);
-                if (Mathf.Abs(knotCurveU - curveU) <= SegmentRuntimeCurveUEpsilon)
-                {
-                    return knotIndex;
-                }
+                int middle = low + (high - low) / 2;
+                if (curveU - ComputeKnotCurveU(spline, middle) > SegmentRuntimeCurveUEpsilon) low = middle + 1;
+                else high = middle;
             }
-
-            return Mathf.Clamp(fallbackIndex, 0, spline.Count - 1);
+            return low < spline.Count && Mathf.Abs(ComputeKnotCurveU(spline, low) - curveU) <= SegmentRuntimeCurveUEpsilon
+                ? low : fallback;
         }
 
         private static int ResolveCurveIndexFromCurveU(Spline spline, float curveU)
@@ -730,6 +699,12 @@ namespace Unity.Splines.Examples
         {
             if (roadData == null || spline == null || !segmentDef.IsValid || IsJunctionInteriorSegment(segmentDef))
             {
+                return;
+            }
+
+            if (roadData.division != null && roadData.division.enabled)
+            {
+                BuildDivisionLaneData(splineIndex, roadData, spline, segmentDef);
                 return;
             }
 
@@ -828,22 +803,23 @@ namespace Unity.Splines.Examples
             }
         }
 
-        private void BuildSegmentSamplePointsForSpline(int roadIndex, int splineIndex, LoftRoadExtensionData roadData, Spline spline)
+        private void BuildSegmentSamplePointsForSpline(int roadIndex, int splineIndex, LoftRoadExtensionData roadData, Spline spline, bool useFastSampler = true)
         {
             if (roadData == null || spline == null || spline.Count <= 0)
             {
                 return;
             }
 
+            var sampler = useFastSampler ? new RoadSplineSampler(spline) : null;
             roadData.samplePoints.Clear();
 
             roadData.CalculateAllWidth();
             float width = roadData.algorithmParameters.allWidth * 0.5f;
             float sampleInterval = Mathf.Max(0.5f, roadData.algorithmParameters.sampleInterval);
             IReadOnlyList<LogicalSegmentDef> logicalSegments = GetLogicalSegments(splineIndex);
-            var tempPoints = new List<RoadSamplePoint>();
-            var curveUs = new List<float>(64);
-            var cumulativeLengths = new List<float>(64);
+            var tempPoints = roadData.samplePoints;
+            using var curveUsLease = UnityEngine.Pool.ListPool<float>.Get(out var curveUs);
+            using var lengthsLease = UnityEngine.Pool.ListPool<float>.Get(out var cumulativeLengths);
 
             for (int segmentIndex = 0; segmentIndex < logicalSegments.Count; segmentIndex++)
             {
@@ -853,33 +829,33 @@ namespace Unity.Splines.Examples
                     continue;
                 }
 
-                BuildSplineArcLengthTable(spline, segmentDef.startCurveU, segmentDef.endCurveU, sampleInterval * 0.25f, curveUs, cumulativeLengths);
+                BuildSplineArcLengthTable(spline, segmentDef.startCurveU, segmentDef.endCurveU, sampleInterval * 0.25f, curveUs, cumulativeLengths, sampler);
                 float totalLength = cumulativeLengths.Count > 0 ? cumulativeLengths[cumulativeLengths.Count - 1] : 0f;
                 if (totalLength <= 0f)
                 {
                     continue;
                 }
 
-                AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, segmentDef.startCurveU, true);
+                AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, segmentDef.startCurveU, true, sampler);
                 for (int knotIndex = 0; knotIndex < spline.Count; knotIndex++)
                 {
-                    float knotCurveU = ComputeKnotCurveU(spline, knotIndex);
+                    float knotCurveU = sampler != null ? sampler.GetKnotCurveU(knotIndex) : ComputeKnotCurveU(spline, knotIndex);
                     if (knotCurveU <= segmentDef.startCurveU + SegmentRuntimeCurveUEpsilon
                         || knotCurveU >= segmentDef.endCurveU - SegmentRuntimeCurveUEpsilon)
                     {
                         continue;
                     }
 
-                    AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, knotCurveU, true);
+                    AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, knotCurveU, true, sampler);
                 }
 
                 for (float targetDistance = sampleInterval; targetDistance < totalLength - sampleInterval * 0.5f; targetDistance += sampleInterval)
                 {
                     float curveU = EvaluateCurveUAtArcDistance(curveUs, cumulativeLengths, targetDistance);
-                    AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, curveU, false);
+                    AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, curveU, false, sampler);
                 }
 
-                AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, segmentDef.endCurveU, true);
+                AppendSamplePoint(tempPoints, roadIndex, splineIndex, spline, width, segmentDef, segmentDef.endCurveU, true, sampler);
             }
 
             tempPoints.Sort((a, b) => a.curveU.CompareTo(b.curveU));
@@ -906,7 +882,6 @@ namespace Unity.Splines.Examples
                 tempPoints[index].globalIndex = index;
             }
 
-            roadData.samplePoints.AddRange(tempPoints);
         }
 
         private void AppendSamplePoint(
@@ -917,12 +892,12 @@ namespace Unity.Splines.Examples
             float width,
             LogicalSegmentDef segmentDef,
             float curveU,
-            bool preferBoundary)
+            bool preferBoundary, RoadSplineSampler sampler)
         {
             curveU = Mathf.Clamp01(curveU);
-            int originalKnotIndex = ResolveKnotIndexAtCurveU(spline, curveU, -1);
+            int originalKnotIndex = sampler != null ? sampler.ResolveKnotIndex(curveU, SegmentRuntimeCurveUEpsilon) : ResolveKnotIndexAtCurveU(spline, curveU, -1);
             bool isOriginalKnot = originalKnotIndex >= 0 && originalKnotIndex < spline.Count
-                && Mathf.Abs(ComputeKnotCurveU(spline, originalKnotIndex) - curveU) <= SegmentRuntimeCurveUEpsilon;
+                && Mathf.Abs((sampler != null ? sampler.GetKnotCurveU(originalKnotIndex) : ComputeKnotCurveU(spline, originalKnotIndex)) - curveU) <= SegmentRuntimeCurveUEpsilon;
 
             bool isSegmentBoundary = preferBoundary
                 || Mathf.Abs(curveU - segmentDef.startCurveU) <= SegmentRuntimeCurveUEpsilon
@@ -930,7 +905,7 @@ namespace Unity.Splines.Examples
 
             destination.Add(new RoadSamplePoint
             {
-                position = transform.TransformPoint(spline.EvaluatePosition(curveU)),
+                position = transform.TransformPoint(sampler != null ? sampler.EvaluatePosition(curveU) : spline.EvaluatePosition(curveU)),
                 roadIndex = roadIndex,
                 splineIndex = splineIndex,
                 curveU = curveU,

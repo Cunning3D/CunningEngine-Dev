@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using System;
 using UnityEngine;
 using System.Collections.Generic;
@@ -14,7 +14,7 @@ using CunningEngine;
 namespace Unity.Splines.Examples
 {
     [ExecuteInEditMode]
-    public class JunctionData : MonoBehaviour, ICunningPolylineSource, ICunningPolylinePrimitiveIntTagSource
+    public partial class JunctionData : MonoBehaviour, ICunningPolylineSource, ICunningPolylinePrimitiveIntTagSource
     {
         const int JunctionRoadPolylineKind = 0;
 
@@ -279,20 +279,28 @@ namespace Unity.Splines.Examples
             // 更新UV参数（从连接的道路中获取）
             UpdateUVParametersFromConnectedRoads();
             
-            // 确保在编辑器中且游戏未运行时才更新
-            if (!Application.isPlaying)
+            if (!Application.isPlaying && !m_ZebraRefreshQueued)
             {
-                // 使用延迟调用来更新斑马线，避免在OnValidate中直接销毁GameObjects
-                EditorApplication.delayCall += () => {
-                    if (this != null) // 检查对象是否仍然存在
-                    {
-                JunctionGenerator.UpdateZebraCrossings(this);
-                
-                // 强制刷新场景视图
-                UnityEditor.SceneView.RepaintAll();
-                    }
-                };
+                m_ZebraRefreshQueued = true;
+                EditorApplication.delayCall += FlushDeferredZebraRefresh;
             }
+        }
+
+        private bool m_ZebraRefreshQueued;
+
+        internal void CancelDeferredZebraRefresh()
+        {
+            if (!m_ZebraRefreshQueued) return;
+            EditorApplication.delayCall -= FlushDeferredZebraRefresh;
+            m_ZebraRefreshQueued = false;
+        }
+
+        private void FlushDeferredZebraRefresh()
+        {
+            CancelDeferredZebraRefresh();
+            if (this == null) return;
+            JunctionGenerator.UpdateZebraCrossings(this);
+            SceneView.RepaintAll();
         }
 
         // 添加从连接道路更新UV参数的方法
@@ -465,11 +473,7 @@ namespace Unity.Splines.Examples
             public bool TryGetRoadData(out LoftRoadExtensionData roadData)
             {
                 roadData = null;
-                return roadBehaviour != null &&
-                    roadBehaviour.RoadExtensionDatas != null &&
-                    splineIndex >= 0 &&
-                    splineIndex < roadBehaviour.RoadExtensionDatas.Count &&
-                    (roadData = roadBehaviour.RoadExtensionDatas[splineIndex]) != null;
+                return roadBehaviour != null && roadBehaviour.TryGetCookedRoadData(splineIndex, out roadData);
             }
 
             public bool TryGetMeshOffset(out float meshOffset)
@@ -518,6 +522,26 @@ namespace Unity.Splines.Examples
                 }
 
                 Vector3 currentPos = roadBehaviour.EvaluateSplineWorldPosition(splineIndex, curveU);
+                return GetResolvedNormalDirection(junctionCenter, spline, marker, curveU, preferredKnotIndex, currentPos);
+            }
+
+            private Vector3 GetResolvedNormalDirection(Vector3 junctionCenter, Spline spline, RoadMarker marker,
+                float curveU, int preferredKnotIndex, Vector3 currentPos)
+            {
+                if (marker != null && marker.isEditableSegmentEndpoint)
+                {
+                    Vector3 tangent = roadBehaviour.EvaluateSplineWorldTangent(splineIndex, curveU);
+                    tangent.y = 0;
+                    if (tangent.sqrMagnitude > Mathf.Epsilon) return (curveU >= .5f ? tangent : -tangent).normalized;
+                }
+                if (marker != null && marker.isGeneratedBoundaryControl
+                    && marker.junctionRef != null && marker.junctionRef.IsImplicitAutoJunction)
+                {
+                    Vector3 tangent = roadBehaviour.EvaluateSplineWorldTangent(splineIndex, curveU);
+                    tangent.y = 0f;
+                    if (tangent.sqrMagnitude > Mathf.Epsilon)
+                        return (marker.boundaryRole == RoadMarkerBoundaryRole.UpperCurveU ? -tangent : tangent).normalized;
+                }
                 if (marker != null && marker.isPinnedToKnot && preferredKnotIndex >= 0 && preferredKnotIndex < spline.Count)
                 {
                     Quaternion knotRotation = spline[preferredKnotIndex].Rotation;
@@ -556,9 +580,31 @@ namespace Unity.Splines.Examples
 
             public EdgePoints GetEdgePoints(Vector3 junctionCenter)
             {
-                Vector3 center = GetConnectionPoint();
-                Vector3 normal = GetNormalDirection(junctionCenter);
+                bool resolved = roadBehaviour.TryResolveConnectedRoadBinding(markerId, splineIndex, knotIndex,
+                    cachedCurveU, cachedPreferredKnotIndex, out var spline, out var marker, out float curveU, out int preferredKnotIndex);
+                Vector3 center = resolved ? roadBehaviour.EvaluateSplineWorldPosition(splineIndex, curveU) : Vector3.zero;
+                Vector3 normal = resolved ? GetResolvedNormalDirection(junctionCenter, spline, marker, curveU, preferredKnotIndex, center)
+                    : Vector3.forward;
+                return BuildEdgePoints(junctionCenter, center, normal);
+            }
+
+            internal void ValidateResolvedEdgePoints(Vector3 junctionCenter)
+            {
+                var expected = BuildEdgePoints(junctionCenter, GetConnectionPoint(), GetNormalDirection(junctionCenter));
+                var actual = GetEdgePoints(junctionCenter);
+                string reference = JsonUtility.ToJson(expected);
+                if (!reference.Contains("point0SidewalkExtended") || reference != JsonUtility.ToJson(actual))
+                    throw new System.InvalidOperationException("Shared road binding changed junction edge points.");
+            }
+
+            private EdgePoints BuildEdgePoints(Vector3 junctionCenter, Vector3 center, Vector3 normal)
+            {
+                if (TryGetRoadData(out var divisionData) && divisionData.division != null && divisionData.division.enabled)
+                    width = divisionData.CarriagewayWidth;
                 Vector3 right = Vector3.Cross(normal, Vector3.up).normalized;
+                bool automaticBoundary = roadBehaviour.TryGetRoadMarker(markerId, out RoadMarker boundaryMarker)
+                    && (boundaryMarker.isEditableSegmentEndpoint
+                        || (boundaryMarker.junctionRef != null && boundaryMarker.junctionRef.IsImplicitAutoJunction));
                 
                 // 计算两侧点
                 Vector3 point0 = center - right * (width * 0.5f);  // 左边点(0点)
@@ -583,6 +629,8 @@ namespace Unity.Splines.Examples
                     // 人行道宽度
                     leftSidewalkWidth = roadData.leftSidewalkWidth.DefaultValue;
                     rightSidewalkWidth = roadData.rightSidewalkWidth.DefaultValue;
+                    if (Vector3.Dot(normal, roadBehaviour.EvaluateSplineWorldTangent(splineIndex, cachedCurveU)) > 0f)
+                        (leftSidewalkWidth, rightSidewalkWidth) = (rightSidewalkWidth, leftSidewalkWidth);
                 }
 
                 // 计算各个延伸点
@@ -605,10 +653,11 @@ namespace Unity.Splines.Examples
                 centerToPoint1.y = 0;
                 
                 // 如果两侧点的方向与法线方向一致,则调整法线
-                if (Vector3.Dot(normal, centerToPoint0) > 0)
+                if (!automaticBoundary && Vector3.Dot(normal, centerToPoint0) > 0)
                 {
                     normal = -normal;
                     right = -right;
+                    (leftSidewalkWidth, rightSidewalkWidth) = (rightSidewalkWidth, leftSidewalkWidth);
                     // 重新计算所有点
                     point0 = center - right * (width * 0.5f);
                     point1 = center + right * (width * 0.5f);
@@ -803,6 +852,9 @@ namespace Unity.Splines.Examples
 
         private void OnDisable()
         {
+            m_HasAppliedEndpointInputs = false;
+            m_AppliedEndpointInputs.Clear();
+            CancelDeferredZebraRefresh();
             ReleaseCunningRenderState();
             DisableRootRoadMeshOutput();
 
@@ -898,43 +950,19 @@ namespace Unity.Splines.Examples
                 edgePoints.Count == meshOffsets.Count;
         }
 
-        private void DrawPointMarker(Vector3 position, float size, Color color, float duration)
-        {
-            // 画十字线标记点
-            Vector3 up = Vector3.up * size;
-            Vector3 right = Vector3.right * size;
-            Vector3 forward = Vector3.forward * size;
-
-            // 垂直线
-            Debug.DrawLine(position - up, position + up, color, duration);
-            // 水平线
-            Debug.DrawLine(position - right, position + right, color, duration);
-            // 前后线
-            Debug.DrawLine(position - forward, position + forward, color, duration);
-        }
-
         private void DrawCurvedLine(Vector3 start, Vector3 end, Vector3 startNormal, Vector3 endNormal, Color color)
         {
-            int segments = 10;
+            const int segments = 10;
+            float curveStrength = curveParameter * Vector3.Distance(start, end);
+            Vector3 startControl = start + startNormal * curveStrength;
+            Vector3 endControl = end + endNormal * curveStrength;
             Vector3 lastPoint = start;
-            
+            Gizmos.color = color;
             for (int i = 1; i <= segments; i++)
             {
                 float t = i / (float)segments;
-                
-                // 计算当前点的法线方向（插值两个法线）
-                Vector3 currentNormal = Vector3.Lerp(startNormal, endNormal, t).normalized;
-                
-                // 计算控制点
-                float curveStrength = curveParameter * Vector3.Distance(start, end);
-                Vector3 startControl = start + startNormal * curveStrength;
-                Vector3 endControl = end + endNormal * curveStrength;
-                
-                // 使用贝塞尔曲线计算当前点
                 Vector3 currentPoint = BezierPoint(start, startControl, endControl, end, t);
-                
-                // 绘制线段
-                Debug.DrawLine(lastPoint, currentPoint, color, 0f);
+                Gizmos.DrawLine(lastPoint, currentPoint);
                 lastPoint = currentPoint;
             }
         }
@@ -957,23 +985,8 @@ namespace Unity.Splines.Examples
         
         private List<Vector3> GenerateCurvePoints(Vector3 start, Vector3 end, Vector3 startNormal, Vector3 endNormal)
         {
-            List<Vector3> points = new List<Vector3>();
-            
-            for (int i = 0; i <= curveSegments; i++)
-            {
-                float t = i / (float)curveSegments;
-                
-                // 计算控制点
-                float curveStrength = curveParameter * Vector3.Distance(start, end);
-                Vector3 startControl = start + startNormal * curveStrength;
-                Vector3 endControl = end + endNormal * curveStrength;
-                
-                // 计算贝塞尔曲线上的点
-                Vector3 point = BezierPoint(start, startControl, endControl, end, t);
-                points.Add(point - transform.position); // 转换到局部坐标
-            }
-            
-            return points;
+            return JunctionCurveSampler.Sample(start, end, startNormal, endNormal,
+                curveParameter, curveSegments, transform.position);
         }
         
         private void MergeSidewalkVertices(List<Vector3> vertices, List<int> triangles, List<Vector2> uvs, List<Vector3> normals)
@@ -1062,11 +1075,6 @@ namespace Unity.Splines.Examples
         private void EnsureChildObjects()
         {
             CacheRootRoadOutputComponents();
-
-            if (meshFilter != null)
-            {
-                meshFilter.sharedMesh = null;
-            }
 
             if (meshRenderer != null)
             {
@@ -1222,14 +1230,7 @@ namespace Unity.Splines.Examples
         {
             int requiredLength = values.Count * 3;
             EnsureBufferCapacity(ref buffer, requiredLength);
-            for (int index = 0; index < values.Count; index++)
-            {
-                int bufferIndex = index * 3;
-                Vector3 value = values[index];
-                buffer[bufferIndex] = value.x;
-                buffer[bufferIndex + 1] = value.y;
-                buffer[bufferIndex + 2] = value.z;
-            }
+            CunningUnityCoordinates.PackCunningVector3Range(values, 0, values.Count, buffer, 0);
 
             return buffer;
         }
@@ -1278,7 +1279,7 @@ namespace Unity.Splines.Examples
                 int triStart = triangleIndex * 3;
                 for (int corner = 0; corner < 3; corner++)
                 {
-                    int sourceVertexIndex = sourceTriangles[triStart + corner];
+                    int sourceVertexIndex = sourceTriangles[triStart + (corner == 0 ? 0 : 3 - corner)];
                     primitivePointIndices.Add(pointBase + sourceVertexIndex);
                     vertexNormals.Add(sourceVertexIndex >= 0 && sourceVertexIndex < sourceNormals.Count ? sourceNormals[sourceVertexIndex] : Vector3.up);
                     vertexUvs.Add(sourceVertexIndex >= 0 && sourceVertexIndex < sourceUvs.Count ? sourceUvs[sourceVertexIndex] : Vector2.zero);
@@ -1339,7 +1340,7 @@ namespace Unity.Splines.Examples
 
                     for (int polygonCornerIndex = 0; polygonCornerIndex < polygon.Length; polygonCornerIndex++)
                     {
-                        int localVertexOffset = polygon[polygonCornerIndex];
+                        int localVertexOffset = polygon[polygonCornerIndex == 0 ? 0 : polygon.Length - polygonCornerIndex];
                         if (localVertexOffset < 0 || localVertexOffset >= verticesPerBlock)
                         {
                             return false;
@@ -1362,6 +1363,7 @@ namespace Unity.Splines.Examples
 
         private bool UploadTriangleDomainToHandle(
             ref ulong handle,
+            JunctionUploadCache cache,
             List<Vector3> positions,
             List<int> primitivePointIndices,
             List<Vector3> vertexNormals,
@@ -1386,6 +1388,9 @@ namespace Unity.Splines.Examples
                 return false;
             }
 
+            if (TryUpdateJunctionDomain(handle, cache, positions, primitivePointIndices, vertexNormals, vertexUvs,
+                primitiveMaterialIndices, primitiveAreaIndices, primitiveOffsets)) return true;
+            cache.handle = 0;
             if (NativeMethods.cunning_geo_clear(handle) == 0)
             {
                 return false;
@@ -1423,6 +1428,7 @@ namespace Unity.Splines.Examples
             uint addedPrimitives = NativeMethods.cunning_geo_add_polys_bulk_nosync(
                 handle,
                 m_CunningPolyPointIdBuffer,
+                (uint)primitivePointIndices.Count,
                 m_CunningPolyOffsetBuffer,
                 (uint)primitiveMaterialIndices.Count);
             if (addedPrimitives != primitiveMaterialIndices.Count)
@@ -1488,7 +1494,10 @@ namespace Unity.Splines.Examples
                 return false;
             }
 
-            return NativeMethods.cunning_geo_sync_cache(handle) != 0;
+            if (NativeMethods.cunning_geo_sync_cache(handle) == 0) return false;
+            cache.Capture(handle, positions, primitivePointIndices, vertexNormals, vertexUvs,
+                primitiveMaterialIndices, primitiveAreaIndices, primitiveOffsets);
+            return true;
         }
 
         private bool BuildAndUploadRoadDomain()
@@ -1504,13 +1513,14 @@ namespace Unity.Splines.Examples
                 return false;
             }
 
-            List<Vector3> positions = new List<Vector3>(roadVertices.Count);
-            List<int> primitivePointIndices = new List<int>(roadTriangles.Count);
-            List<Vector3> vertexDomainNormals = new List<Vector3>(roadTriangles.Count);
-            List<Vector2> vertexDomainUvs = new List<Vector2>(roadTriangles.Count);
-            List<int> primitiveMaterialIndices = new List<int>(roadTriangles.Count / 3);
-            List<int> primitiveAreaIndices = new List<int>(roadTriangles.Count / 3);
-            List<uint> primitiveOffsets = new List<uint>(roadTriangles.Count / 3 + 1) { 0u };
+            m_RoadDomainBuffers.Clear();
+            var positions = m_RoadDomainBuffers.positions;
+            var primitivePointIndices = m_RoadDomainBuffers.indices;
+            var vertexDomainNormals = m_RoadDomainBuffers.normals;
+            var vertexDomainUvs = m_RoadDomainBuffers.uvs;
+            var primitiveMaterialIndices = m_RoadDomainBuffers.materials;
+            var primitiveAreaIndices = m_RoadDomainBuffers.areas;
+            var primitiveOffsets = m_RoadDomainBuffers.offsets;
 
             AppendTriangleSection(
                 positions,
@@ -1529,6 +1539,7 @@ namespace Unity.Splines.Examples
 
             return UploadTriangleDomainToHandle(
                 ref m_CunningRoadHandle,
+                m_RoadUploadCache,
                 positions,
                 primitivePointIndices,
                 vertexDomainNormals,
@@ -1540,21 +1551,14 @@ namespace Unity.Splines.Examples
 
         private bool BuildAndUploadSidewalkBundleDomain()
         {
-            List<Vector3> positions = new List<Vector3>(
-                sidewalkVertices.Count
-                + curbLeftPositions.Count + curbRightPositions.Count
-                + roadEdgeLeftPositions.Count + roadEdgeRightPositions.Count
-                + roadEdgeOuterLeftPositions.Count + roadEdgeOuterRightPositions.Count);
-            List<int> primitivePointIndices = new List<int>(
-                sidewalkTriangles.Count
-                + curbLeftIndices.Count + curbRightIndices.Count
-                + roadEdgeLeftIndices.Count + roadEdgeRightIndices.Count
-                + roadEdgeOuterLeftIndices.Count + roadEdgeOuterRightIndices.Count);
-            List<Vector3> vertexDomainNormals = new List<Vector3>(primitivePointIndices.Capacity);
-            List<Vector2> vertexDomainUvs = new List<Vector2>(primitivePointIndices.Capacity);
-            List<int> primitiveMaterialIndices = new List<int>();
-            List<int> primitiveAreaIndices = new List<int>();
-            List<uint> primitiveOffsets = new List<uint> { 0u };
+            m_SidewalkDomainBuffers.Clear();
+            var positions = m_SidewalkDomainBuffers.positions;
+            var primitivePointIndices = m_SidewalkDomainBuffers.indices;
+            var vertexDomainNormals = m_SidewalkDomainBuffers.normals;
+            var vertexDomainUvs = m_SidewalkDomainBuffers.uvs;
+            var primitiveMaterialIndices = m_SidewalkDomainBuffers.materials;
+            var primitiveAreaIndices = m_SidewalkDomainBuffers.areas;
+            var primitiveOffsets = m_SidewalkDomainBuffers.offsets;
 
             if (!AppendBlockPolygons(
                 positions,
@@ -1691,6 +1695,7 @@ namespace Unity.Splines.Examples
 
             return UploadTriangleDomainToHandle(
                 ref m_CunningSidewalkHandle,
+                m_SidewalkUploadCache,
                 positions,
                 primitivePointIndices,
                 vertexDomainNormals,
@@ -1754,6 +1759,7 @@ namespace Unity.Splines.Examples
 
         public void UpdateJunctionMesh()
         {
+            m_HasAppliedEndpointInputs = false;
             // 如果在编辑模式下且设置为忽略更新，则不执行更新
             if (editMode && ignoreRoadUpdates)
             {
@@ -1765,6 +1771,7 @@ namespace Unity.Splines.Examples
                 return;
             }
 
+            long phaseStarted = RoadRuntimePerformance.Start();
             SortConnectedRoads();
 
             // 设置位置到路口中心
@@ -1840,7 +1847,10 @@ namespace Unity.Splines.Examples
             roadEdgeOuterRightTextures.Clear();
             roadEdgeOuterRightIndices.Clear();
             
-            // 生成边缘顶点
+            RoadRuntimePerformance.RecordJunctionPrepare(phaseStarted);
+            long buildPartStarted = RoadRuntimePerformance.Start();
+            var roadBoundary = new List<Vector3>();
+            // Build paving from the same curve samples used by the curbs.
             for (int i = 0; i < edgePoints.Count; i++)
             {
                 int nextIndex = (i + 1) % edgePoints.Count;
@@ -1859,6 +1869,13 @@ namespace Unity.Splines.Examples
                     currentEdge.normal1,
                     nextEdge.normal0
                 );
+                roadBoundary.Add(currentEdge.point0 - transform.position + Vector3.up * currentMeshOffset);
+                for (int pointIndex = 0; pointIndex < curbInnerCurvePoints.Count; pointIndex++)
+                {
+                    float t = pointIndex / (float)Mathf.Max(1, curbInnerCurvePoints.Count - 1);
+                    roadBoundary.Add(curbInnerCurvePoints[pointIndex]
+                        + Vector3.up * Mathf.Lerp(currentMeshOffset, nextMeshOffset, t));
+                }
                 
                 List<Vector3> curbOuterCurvePoints = GenerateCurvePoints(
                     currentEdge.point1CurbExtended,
@@ -1867,12 +1884,7 @@ namespace Unity.Splines.Examples
                     nextEdge.normal0
                 );
                 
-                List<Vector3> roadEdgeInnerCurvePoints = GenerateCurvePoints(
-                    currentEdge.point1CurbExtended,
-                    nextEdge.point0CurbExtended,
-                    currentEdge.normal1,
-                    nextEdge.normal0
-                );
+                List<Vector3> roadEdgeInnerCurvePoints = curbOuterCurvePoints;
                 
                 List<Vector3> roadEdgeOuterCurvePoints = GenerateCurvePoints(
                     currentEdge.point1RoadEdgeExtended,
@@ -1881,12 +1893,7 @@ namespace Unity.Splines.Examples
                     nextEdge.normal0
                 );
 
-                List<Vector3> sidewalkInnerCurvePoints = GenerateCurvePoints(
-                    currentEdge.point1RoadEdgeExtended,
-                    nextEdge.point0RoadEdgeExtended,
-                    currentEdge.normal1,
-                    nextEdge.normal0
-                );
+                List<Vector3> sidewalkInnerCurvePoints = roadEdgeOuterCurvePoints;
 
                 List<Vector3> sidewalkOuterCurvePoints = GenerateCurvePoints(
                     currentEdge.point1SidewalkExtended,
@@ -2481,8 +2488,16 @@ namespace Unity.Splines.Examples
             }
             
             // 确保所有子对象存在
+            RoadRuntimePerformance.RecordJunctionProfiles(buildPartStarted);
+            buildPartStarted = RoadRuntimePerformance.Start();
             EnsureChildObjects();
+            RoadRuntimePerformance.RecordJunctionObjects(buildPartStarted);
+            buildPartStarted = RoadRuntimePerformance.Start();
 
+            RoadJunctionSurface.Fill(roadBoundary, roadVertices, roadNormals, roadUvs, roadTriangles);
+            RoadRuntimePerformance.RecordJunctionSurface(buildPartStarted);
+            RoadRuntimePerformance.RecordJunctionBuild(phaseStarted);
+            phaseStarted = RoadRuntimePerformance.Start();
             bool roadUploadOk = BuildAndUploadRoadDomain();
             bool sidewalkUploadOk = BuildAndUploadSidewalkBundleDomain();
             if (!roadUploadOk && roadVertices.Count > 0 && roadTriangles.Count > 0)
@@ -2502,105 +2517,34 @@ namespace Unity.Splines.Examples
                 Debug.LogError($"Failed to upload junction sidewalk bundle geometry for {name}.");
             }
 
+            RoadRuntimePerformance.RecordJunctionUpload(phaseStarted);
+            phaseStarted = RoadRuntimePerformance.Start();
             RefreshRoadCunningMesh(roadUploadOk);
             RefreshSidewalkCunningMesh(sidewalkUploadOk);
-            
-            // Debug绘制
-            for (int i = 0; i < edgePoints.Count; i++)
-            {
-                int nextIndex = (i + 1) % edgePoints.Count;
-                var currentRoad = validConnectedRoads[i];
-                var currentEdge = edgePoints[i];
-                var nextEdge = edgePoints[nextIndex];
-                
-                // 获取当前道路的meshOffset
-                float currentMeshOffset = meshOffsets[i];
-                float nextMeshOffset = meshOffsets[nextIndex];
-                
-                // 绘制当前点
-                DrawPointMarker(currentRoad.GetConnectionPoint(), 0.5f, Color.red, 0f);
-                
-                // 绘制原始边缘线
-                Vector3 point0WithOffset = currentEdge.point0 + Vector3.up * currentMeshOffset;
-                Vector3 point1WithOffset = currentEdge.point1 + Vector3.up * currentMeshOffset;
-                Debug.DrawLine(point0WithOffset, point1WithOffset, Color.green, 0f);
-                
-                // 路缘延伸线（青色）
-                Vector3 point0CurbExtendedWithOffset = currentEdge.point0CurbExtended + Vector3.up * currentMeshOffset;
-                Vector3 point1CurbExtendedWithOffset = currentEdge.point1CurbExtended + Vector3.up * currentMeshOffset;
-                Debug.DrawLine(point0WithOffset, point0CurbExtendedWithOffset, Color.cyan, 0f);
-                Debug.DrawLine(point1WithOffset, point1CurbExtendedWithOffset, Color.cyan, 0f);
-                
-                // 马路牙子延伸线（橙色）
-                Vector3 point0RoadEdgeExtendedWithOffset = currentEdge.point0RoadEdgeExtended + Vector3.up * currentMeshOffset;
-                Vector3 point1RoadEdgeExtendedWithOffset = currentEdge.point1RoadEdgeExtended + Vector3.up * currentMeshOffset;
-                Debug.DrawLine(point0CurbExtendedWithOffset, point0RoadEdgeExtendedWithOffset, new Color(1f, 0.5f, 0f), 0f);
-                Debug.DrawLine(point1CurbExtendedWithOffset, point1RoadEdgeExtendedWithOffset, new Color(1f, 0.5f, 0f), 0f);
-                
-                // 人行道延伸线（紫色）
-                Vector3 point0SidewalkExtendedWithOffset = currentEdge.point0SidewalkExtended + Vector3.up * currentMeshOffset;
-                Vector3 point1SidewalkExtendedWithOffset = currentEdge.point1SidewalkExtended + Vector3.up * currentMeshOffset;
-                Debug.DrawLine(point0RoadEdgeExtendedWithOffset, point0SidewalkExtendedWithOffset, new Color(0.5f, 0f, 0.5f), 0f);
-                Debug.DrawLine(point1RoadEdgeExtendedWithOffset, point1SidewalkExtendedWithOffset, new Color(0.5f, 0f, 0.5f), 0f);
-                
-                // 绘制法线方向
-                float normalLength = 2f;
-                // 中心点法线
-                Vector3 centerPoint = (point0WithOffset + point1WithOffset) * 0.5f;
-                Debug.DrawLine(centerPoint, centerPoint + currentEdge.normal * normalLength, Color.blue, 0f);
-                // 左侧点法线（使用旋转后的法线）
-                Debug.DrawLine(point0WithOffset, point0WithOffset + currentEdge.normal0 * normalLength, Color.blue, 0f);
-                // 右侧点法线（使用旋转后的法线）
-                Debug.DrawLine(point1WithOffset, point1WithOffset + currentEdge.normal1 * normalLength, Color.blue, 0f);
-                
-                // 连接当前边的1点到下一个边的0点（使用曲线）
-                DrawCurvedLine(
-                    point1WithOffset,
-                    nextEdge.point0 + Vector3.up * nextMeshOffset,
-                    currentEdge.normal1,  // 使用旋转后的法线
-                    nextEdge.normal0,     // 使用旋转后的法线
-                    Color.yellow
-                );
-
-                // 路缘延伸点曲线（青色）
-                DrawCurvedLine(
-                    point1CurbExtendedWithOffset,
-                    nextEdge.point0CurbExtended + Vector3.up * nextMeshOffset,
-                    currentEdge.normal1,
-                    nextEdge.normal0,
-                    Color.cyan
-                );
-                
-                // 马路牙子延伸点曲线（橙色）
-                DrawCurvedLine(
-                    point1RoadEdgeExtendedWithOffset,
-                    nextEdge.point0RoadEdgeExtended + Vector3.up * nextMeshOffset,
-                    currentEdge.normal1,
-                    nextEdge.normal0,
-                    new Color(1f, 0.5f, 0f)
-                );
-                
-                // 人行道延伸点曲线（紫色）
-                DrawCurvedLine(
-                    point1SidewalkExtendedWithOffset,
-                    nextEdge.point0SidewalkExtended + Vector3.up * nextMeshOffset,
-                    currentEdge.normal1,
-                    nextEdge.normal0,
-                    new Color(0.5f, 0f, 0.5f)
-                );
-            }
-            
-            // 更新斑马线
-            JunctionGenerator.UpdateZebraCrossings(this);
+            RoadRuntimePerformance.RecordJunctionRender(phaseStarted);
+            phaseStarted = RoadRuntimePerformance.Start();
+            JunctionGenerator.UpdateZebraCrossings(this, validConnectedRoads, edgePoints, meshOffsets, center);
+            RoadRuntimePerformance.RecordJunctionZebra(phaseStarted);
+            long laneStarted = RoadRuntimePerformance.Start();
 
             // 更新车道连接
             if (!isPreview)
             {
-                UpdateLaneConnections();
+                UpdateLaneConnections(validConnectedRoads, edgePoints);
             }
+            RoadRuntimePerformance.RecordJunctionLanes(laneStarted);
+            RoadRuntimePerformance.RecordJunctionDownstream(phaseStarted);
+            if (roadUploadOk && sidewalkUploadOk) CaptureAppliedEndpointInputs();
         }
 
         private void OnDrawGizmos()
+        {
+            long started = RoadGizmoProfiler.Begin();
+            try { DrawJunctionGizmosCore(); }
+            finally { RoadGizmoProfiler.End(started, "junction"); }
+        }
+
+        private void DrawJunctionGizmosCore()
         {
             // 检查是否应该显示Gizmos
             if (!ShowGizmos)
@@ -2626,6 +2570,14 @@ namespace Unity.Splines.Examples
             
             for (int i = 0; i < validConnectedRoads.Count; i++)
             {
+                if (ShowCenterPoints)
+                {
+                    Vector3 point = validConnectedRoads[i].GetConnectionPoint();
+                    Gizmos.color = Color.red;
+                    Gizmos.DrawLine(point - Vector3.up * 0.5f, point + Vector3.up * 0.5f);
+                    Gizmos.DrawLine(point - Vector3.right * 0.5f, point + Vector3.right * 0.5f);
+                    Gizmos.DrawLine(point - Vector3.forward * 0.5f, point + Vector3.forward * 0.5f);
+                }
                 var currentEdge = edgePoints[i];
                 int nextIndex = (i + 1) % edgePoints.Count;
                 var nextEdge = edgePoints[nextIndex];
@@ -2892,12 +2844,18 @@ namespace Unity.Splines.Examples
             }
         }
 
-        private void UpdateLaneConnections()
+        internal void ValidateLaneRoadDataLookup()
         {
-            SortConnectedRoads();
+            if (laneConnector == null) InitializeLaneConnector();
+            if (TryCollectValidConnectedRoadData(GetJunctionCenter(), out var roads, out var edges, out _))
+                laneConnector.ValidateDataLookup(roads, edges);
+        }
+
+        private void UpdateLaneConnections(List<ConnectedRoad> roads, List<EdgePoints> edges)
+        {
             if (laneConnector != null)
             {
-                laneConnector.GenerateConnections();
+                laneConnector.GenerateConnections(roads, edges);
             }
         }
 
@@ -2953,186 +2911,87 @@ namespace Unity.Splines.Examples
                 this.junctionData = junction;
             }
 
-            // 生成车道连接
-            public void GenerateConnections()
+            private readonly RoadLaneConnectionPlanner planner = new RoadLaneConnectionPlanner();
+            private readonly List<RoadLaneConnectionPlanner.Endpoint> plannerEndpoints = new List<RoadLaneConnectionPlanner.Endpoint>();
+            private readonly List<RoadLaneConnectionPlanner.Connection> plannedConnections = new List<RoadLaneConnectionPlanner.Connection>();
+            private readonly List<JunctionLaneEndpoint> laneEndpoints = new List<JunctionLaneEndpoint>();
+            private readonly List<LoftRoadBehaviour.LaneJunctionEndpointInfo> endpointBuffer = new List<LoftRoadBehaviour.LaneJunctionEndpointInfo>();
+            private readonly Dictionary<(int road, int spline, long marker, int knot), int> ports = new Dictionary<(int, int, long, int), int>();
+            private readonly HashSet<(int port, int lane, bool inbound)> endpointKeys = new HashSet<(int, int, bool)>();
+
+            public void GenerateConnections(List<ConnectedRoad> roads, List<EdgePoints> edges)
             {
-                if (junctionData == null)
+                if (junctionData == null) return;
+                long started = RoadRuntimePerformance.Start();
+                plannerEndpoints.Clear(); laneEndpoints.Clear(); ports.Clear(); endpointKeys.Clear();
+                Vector3 center = junctionData.GetJunctionCenter();
+                foreach (var road in roads)
                 {
-                    return;
-                }
-
-                laneConnections.Clear();
-
-                junctionData.CalculateLtRVectors();
-                var inLanes = new List<JunctionLaneEndpoint>();
-                var outLanes = new List<JunctionLaneEndpoint>();
-                var endpointBuffer = new List<LoftRoadBehaviour.LaneJunctionEndpointInfo>();
-                var collectedEndpointKeys = new HashSet<(int roadId, int splineIndex, long markerId, int laneIndex, bool isInbound)>();
-
-                foreach (var road in junctionData.connectedRoads)
-                {
-                    if (road == null || !road.HasValidSplineReference() || !road.TryGetRoadData(out var roadData))
-                    {
-                        continue;
-                    }
-
+                    if (road == null || !road.HasValidSplineReference()) continue;
+                    if (!road.roadBehaviour.TryResolveConnectedRoadBinding(road.markerId, road.splineIndex, road.knotIndex,
+                        road.cachedCurveU, road.cachedPreferredKnotIndex, out _, out _, out float bindingU, out int bindingKnot)) continue;
+                    var key = (road.roadBehaviour.GetInstanceID(), road.splineIndex, road.markerId, road.markerId != 0 ? -1 : bindingKnot);
+                    if (!ports.TryGetValue(key, out int port)) { port = ports.Count; ports.Add(key, port); }
                     endpointBuffer.Clear();
-                    road.roadBehaviour.CollectLaneEndpointsForJunction(junctionData, road.splineIndex, road.markerId, endpointBuffer);
-                    for (int endpointIndex = 0; endpointIndex < endpointBuffer.Count; endpointIndex++)
+                    road.roadBehaviour.CollectLaneEndpointsForJunction(junctionData, road.splineIndex, road.markerId, endpointBuffer, center);
+                    foreach (var endpoint in endpointBuffer)
                     {
-                        LoftRoadBehaviour.LaneJunctionEndpointInfo endpoint = endpointBuffer[endpointIndex];
-                        var endpointKey = (
-                            roadId: road.roadBehaviour != null ? road.roadBehaviour.GetInstanceID() : 0,
-                            splineIndex: endpoint.splineIndex,
-                            markerId: endpoint.boundaryMarkerId,
-                            laneIndex: endpoint.localLaneIndex,
-                            isInbound: endpoint.isInboundLane);
-                        if (!collectedEndpointKeys.Add(endpointKey))
-                        {
-                            continue;
-                        }
-
-                        var laneEndpoint = new JunctionLaneEndpoint(
-                            endpoint.point,
-                            endpoint.inwardNormal,
-                            endpoint.localLaneIndex,
-                            road,
-                            endpoint.boundaryMarkerId);
-
-                        if (endpoint.isInboundLane)
-                        {
-                            inLanes.Add(laneEndpoint);
-                        }
-                        else
-                        {
-                            outLanes.Add(laneEndpoint);
-                        }
+                        float endpointU = endpoint.isStartBoundary ? 0 : 1;
+                        if (road.roadBehaviour.TryGetRoadMarker(endpoint.boundaryMarkerId, out var marker)) endpointU = marker.curveU;
+                        if (Mathf.Abs(endpointU - bindingU) > .00001f) continue;
+                        if (!endpointKeys.Add((port, endpoint.localLaneIndex, endpoint.isInboundLane))) continue;
+                        laneEndpoints.Add(new JunctionLaneEndpoint(endpoint.point, endpoint.inwardNormal, endpoint.localLaneIndex, road, endpoint.boundaryMarkerId));
+                        plannerEndpoints.Add(new RoadLaneConnectionPlanner.Endpoint(port, endpoint.localLaneIndex,
+                            endpoint.point, endpoint.inwardNormal, endpoint.isInboundLane));
                     }
                 }
-
-                Debug.Log($"找到 {inLanes.Count} 个入口车道和 {outLanes.Count} 个出口车道");
-
-                foreach (var outLane in outLanes)
+                RoadRuntimePerformance.RecordLaneCollect(started);
+                started = RoadRuntimePerformance.Start();
+                planner.Build(plannerEndpoints, plannedConnections);
+                RoadRuntimePerformance.RecordLaneMatch(started);
+                started = RoadRuntimePerformance.Start();
+                int count = 0;
+                foreach (var planned in plannedConnections)
                 {
-                    var possibleInLanes = inLanes.Where(inLane => 
-                    {
-                        if (inLane.road == null || outLane.road == null)
-                        {
-                            return false;
-                        }
-
-                        if (inLane.road.roadBehaviour == outLane.road.roadBehaviour &&
-                            inLane.road.splineIndex == outLane.road.splineIndex &&
-                            inLane.markerId == outLane.markerId)
-                        {
-                            return false;
-                        }
-
-                        if (!junctionData.roadLtRVectors.TryGetValue(inLane.road, out var ltRData)) return false;
-
-                        Vector3 connectionDirection = (outLane.pos - inLane.pos).normalized;
-                        float angle = Vector3.Angle(connectionDirection, ltRData.ltRVector);
-
-                        if (outLane.road == null || !outLane.road.TryGetRoadData(out var outRoadData))
-                            return false;
-
-                        if (outLane.laneIndex >= outRoadData.leftLaneCount)
-                        {
-                            int forwardLaneIndex = outLane.laneIndex - outRoadData.leftLaneCount;
-                            int forwardLaneCount = outRoadData.rightLaneCount;
-
-                            if (forwardLaneCount > 3 && forwardLaneIndex >= forwardLaneCount - 2)
-                            {
-                                return true;
-                            }
-
-                            return angle <= 100;
-                        }
-
-                        return angle <= 100;
-                    }).ToList();
-
-                    possibleInLanes.Sort((a, b) =>
-                    {
-                        float angleA = Vector3.Angle(outLane.normal, a.normal);
-                        float angleB = Vector3.Angle(outLane.normal, b.normal);
-                        float distanceA = Vector3.Distance(outLane.pos, a.pos);
-                        float distanceB = Vector3.Distance(outLane.pos, b.pos);
-                        
-                        // 计算综合得分（角度权重更大）
-                        float scoreA = angleA * 2 + distanceA;
-                        float scoreB = angleB * 2 + distanceB;
-                        return scoreA.CompareTo(scoreB);
-                    });
-
-                    foreach (var inLane in possibleInLanes)
-                    {
-                        var connection = new LaneConnection
-                        {
-                            startPoint = outLane.pos,
-                            endPoint = inLane.pos,
-                            startNormal = outLane.normal,
-                            endNormal = inLane.normal,
-                            startLaneIndex = outLane.laneIndex,
-                            endLaneIndex = inLane.laneIndex,
-                            startRoadID = outLane.road.roadBehaviour.GetInstanceID(),
-                            endRoadID = inLane.road.roadBehaviour.GetInstanceID(),
-                            startSplineIndex = outLane.road.splineIndex,
-                            endSplineIndex = inLane.road.splineIndex,
-                            startKnotIndex = outLane.road.cachedPreferredKnotIndex >= 0 ? outLane.road.cachedPreferredKnotIndex : outLane.road.knotIndex,
-                            endKnotIndex = inLane.road.cachedPreferredKnotIndex >= 0 ? inLane.road.cachedPreferredKnotIndex : inLane.road.knotIndex,
-                            startJunction = junctionData,
-                            endJunction = junctionData
-                        };
-
-                        connection.curvePoints = GenerateCurvePoints(
-                            connection.startPoint,
-                            connection.endPoint,
-                            connection.startNormal,
-                            connection.endNormal
-                        );
-
-                        laneConnections.Add(connection);
-                    }
+                    var incoming = laneEndpoints[planned.source]; var outgoing = laneEndpoints[planned.target];
+                    LaneConnection connection;
+                    if (count < laneConnections.Count) connection = laneConnections[count];
+                    else { connection = new LaneConnection(); laneConnections.Add(connection); }
+                    count++;
+                    connection.startPoint = incoming.pos; connection.endPoint = outgoing.pos;
+                    connection.startNormal = incoming.normal; connection.endNormal = outgoing.normal;
+                    connection.startLaneIndex = incoming.laneIndex; connection.endLaneIndex = outgoing.laneIndex;
+                    connection.startRoadID = incoming.road.roadBehaviour.GetInstanceID();
+                    connection.endRoadID = outgoing.road.roadBehaviour.GetInstanceID();
+                    connection.startSplineIndex = incoming.road.splineIndex; connection.endSplineIndex = outgoing.road.splineIndex;
+                    connection.startKnotIndex = incoming.road.cachedPreferredKnotIndex >= 0 ? incoming.road.cachedPreferredKnotIndex : incoming.road.knotIndex;
+                    connection.endKnotIndex = outgoing.road.cachedPreferredKnotIndex >= 0 ? outgoing.road.cachedPreferredKnotIndex : outgoing.road.knotIndex;
+                    connection.startJunction = junctionData; connection.endJunction = junctionData;
+                    JunctionCurveSampler.SampleInto(connection.curvePoints, incoming.pos, outgoing.pos, incoming.normal, outgoing.normal,
+                        junctionData.curveParameter, Mathf.Max(2, junctionData.curveSegments));
                 }
+                if (count < laneConnections.Count) laneConnections.RemoveRange(count, laneConnections.Count - count);
+                RoadRuntimePerformance.RecordLaneCurves(started);
             }
 
-            // 生成曲线点
-            private List<Vector3> GenerateCurvePoints(Vector3 start, Vector3 end, Vector3 startNormal, Vector3 endNormal)
+            internal void ValidateDataLookup(List<ConnectedRoad> roads, List<EdgePoints> edges)
             {
-                List<Vector3> points = new List<Vector3>();
-                float curveStrength = junctionData.curveParameter * Vector3.Distance(start, end);
-                
-                for (int i = 0; i <= junctionData.curveSegments; i++)
-                {
-                    float t = i / (float)junctionData.curveSegments;
-                    
-                    // 计算控制点
-                    Vector3 startControl = start + startNormal * curveStrength;
-                    Vector3 endControl = end + endNormal * curveStrength;
-                    
-                    // 计算贝塞尔曲线上的点
-                    Vector3 point = BezierPoint(start, startControl, endControl, end, t);
-                    points.Add(point);
-                }
-                
-                return points;
-            }
-
-            private Vector3 BezierPoint(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t)
-            {
-                float u = 1 - t;
-                float tt = t * t;
-                float uu = u * u;
-                float uuu = uu * u;
-                float ttt = tt * t;
-                
-                Vector3 p = uuu * p0;
-                p += 3 * uu * t * p1;
-                p += 3 * u * tt * p2;
-                p += ttt * p3;
-                
-                return p;
+                RoadLaneConnectionPlanner.Validate();
+                GenerateConnections(roads, edges);
+                var expected = laneConnections.Select(JsonUtility.ToJson).ToArray();
+                var storage = laneConnections.ToArray();
+                var curves = laneConnections.Select(c => c.curvePoints).ToArray();
+                GenerateConnections(roads, edges);
+                if (!expected.SequenceEqual(laneConnections.Select(JsonUtility.ToJson)))
+                    throw new InvalidOperationException("Lane routing is not deterministic.");
+                for (int i = 0; i < storage.Length; i++)
+                    if (!ReferenceEquals(storage[i], laneConnections[i]) || !ReferenceEquals(curves[i], laneConnections[i].curvePoints))
+                        throw new InvalidOperationException("Lane routing discarded reusable output storage.");
+                GenerateConnections(new List<ConnectedRoad>(), new List<EdgePoints>());
+                if (laneConnections.Count != 0) throw new InvalidOperationException("Removed ports retained lane connections.");
+                GenerateConnections(roads, edges);
+                if (!expected.SequenceEqual(laneConnections.Select(JsonUtility.ToJson)))
+                    throw new InvalidOperationException("Reconnected ports changed lane routing.");
             }
 
             // 绘制车道连接的Gizmos
@@ -3210,12 +3069,9 @@ namespace Unity.Splines.Examples
         }
 
         // 计算LtRVector的方法
-        private void CalculateLtRVectors()
+        private void CalculateLtRVectors(List<ConnectedRoad> validConnectedRoads, List<EdgePoints> edgePoints)
         {
             roadLtRVectors.Clear();
-            Vector3 center = GetJunctionCenter();
-            if (!TryCollectValidConnectedRoadData(center, out var validConnectedRoads, out var edgePoints, out _))
-                return;
 
             for (int i = 0; i < validConnectedRoads.Count; i++)
             {
@@ -3237,7 +3093,6 @@ namespace Unity.Splines.Examples
                     roadLtRVectors[road] = (ltRVector, length);
                     
                     // Debug输出
-                    Debug.Log($"Road {road.roadBehaviour.name} LtRVector: {ltRVector}, Length: {length}");
                 }
             }
         }
@@ -3517,18 +3372,7 @@ namespace Unity.Splines.Examples
 
         private List<Vector3> GenerateCurvePointsWorld(Vector3 start, Vector3 end, Vector3 startNormal, Vector3 endNormal)
         {
-            var points = new List<Vector3>();
-            float curveStrength = curveParameter * Vector3.Distance(start, end);
-            Vector3 startControl = start + startNormal * curveStrength;
-            Vector3 endControl = end + endNormal * curveStrength;
-
-            for (int i = 0; i <= curveSegments; i++)
-            {
-                float t = i / (float)curveSegments;
-                points.Add(BezierPoint(start, startControl, endControl, end, t));
-            }
-
-            return points;
+            return JunctionCurveSampler.Sample(start, end, startNormal, endNormal, curveParameter, curveSegments);
         }
     }
 }
